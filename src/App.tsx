@@ -3,7 +3,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { randomQuip } from "./quips";
 import { eventToKeysym } from "./keysym";
-import AgentPanel from "./AgentPanel";
+import AgentPanel, { ShareState } from "./AgentPanel";
+import { decodeAtomicUpdate } from "./frameUpdate";
+import RdpPerformance, { PaintSample } from "./RdpPerformance";
+import RdpAudio from "./RdpAudio";
+
+type Protocol = "vnc" | "rdp";
+type RdpAuth = "password" | "smartcard";
+interface ConnectionOptions { protocol: Protocol; width?: number; height?: number; rdp_auth?: RdpAuth }
+interface TrustRequest { id: string; host: string; port: number; fingerprint: string }
 
 interface ServerInfo {
   width: number;
@@ -13,12 +21,12 @@ interface ServerInfo {
   encrypted: boolean;
 }
 
-// Honest security posture for a session. Raw VNC is "compatibility mode": how
-// safe it is depends on the server and network, and Seance shouldn't pretend
-// otherwise.
+// Honest security posture for a session. Raw VNC security depends on the
+// server and network, and Seance should not imply guarantees it cannot provide.
 function SecurityBadge({ session }: { session: Session }) {
   const auth =
-    session.security === "vnc-auth"
+    session.security === "rdp-smartcard-tofu" ? "RDP smartcard / trusted key" :
+    session.security === "rdp-nla-tofu" ? "RDP NLA / trusted key" : session.security === "vnc-auth"
       ? "legacy VNC"
       : session.security === "apple-dh"
       ? "Apple auth"
@@ -28,7 +36,7 @@ function SecurityBadge({ session }: { session: Session }) {
   const enc = session.encrypted ? "encrypted" : "unencrypted";
   const title =
     `${auth === "no-auth" ? "No authentication" : auth}, ${enc} transport. ` +
-    "Compatibility mode — security depends on your VNC server and network.";
+    (session.protocol === "rdp" ? "TLS host key explicitly trusted on first use. No CA or certificate-expiry validation." : "Security depends on your VNC server and network configuration.");
   return (
     <span className={`posture posture-${level}`} title={title}>
       {auth === "no-auth" ? "⚠ no-auth" : auth} · {enc}
@@ -37,7 +45,7 @@ function SecurityBadge({ session }: { session: Session }) {
 }
 
 // A live session shown as a tab.
-interface Session {
+interface Session extends ConnectionOptions {
   id: number;
   host: string;
   port: number;
@@ -50,7 +58,7 @@ interface Session {
 }
 
 /// What we need to offer one-click reconnect after a session drops.
-interface DroppedSession {
+interface DroppedSession extends ConnectionOptions {
   host: string;
   port: number;
   username: string | null;
@@ -64,6 +72,8 @@ const OP_RECT = 0;
 const OP_COPYRECT = 1;
 const OP_CURSOR = 2;
 const OP_RESIZE = 3;
+const OP_DEFAULT_CURSOR = 4;
+const OP_ATOMIC_RECTS = 5;
 
 function applyOp(
   canvas: HTMLCanvasElement,
@@ -74,6 +84,16 @@ function applyOp(
 ) {
   const dv = new DataView(buf);
   switch (dv.getUint8(0)) {
+    case OP_ATOMIC_RECTS: {
+      const rects = decodeAtomicUpdate(buf, canvas.width, canvas.height);
+      for (const rect of rects) {
+        ctx.putImageData(new ImageData(rect.pixels, rect.w, rect.h), rect.x, rect.y);
+      }
+      break;
+    }
+    case OP_DEFAULT_CURSOR:
+      canvas.style.cursor = "default";
+      break;
     case OP_RECT: {
       const x = dv.getUint16(5, true);
       const y = dv.getUint16(7, true);
@@ -143,7 +163,7 @@ function pointerFromEvent(canvas: HTMLCanvasElement, clientX: number, clientY: n
 
 const RECENT_KEY = "seance.recentHosts"; // legacy — migrated into saved hosts
 
-interface SavedHost {
+interface SavedHost extends ConnectionOptions {
   name: string;
   host: string;
   port: number;
@@ -159,7 +179,18 @@ export default function App() {
   const [connecting, setConnecting] = useState(false);
 
   const [host, setHost] = useState("");
+  const [protocol, setProtocol] = useState<Protocol>("vnc");
+  const [rdpAuth, setRdpAuth] = useState<RdpAuth>("password");
+  const [smartcardConsent, setSmartcardConsent] = useState(false);
+  const [smartcardSupported, setSmartcardSupported] = useState(false);
+  const smartcardMode = protocol === "rdp" && rdpAuth === "smartcard";
+  useEffect(() => { invoke<{smartcard: boolean}>("rdp_capabilities")
+    .then(c => setSmartcardSupported(c?.smartcard === true)).catch(() => {}); }, []);
+  const [desktopSize, setDesktopSize] = useState("3840x2160");
+  const [trust, setTrust] = useState<TrustRequest | null>(null);
+  const [resetTrust, setResetTrust] = useState(false);
   const [port, setPort] = useState("5900");
+  useEffect(() => { setSmartcardConsent(false); }, [host, port, protocol, rdpAuth]);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [remember, setRemember] = useState(false);
@@ -180,6 +211,23 @@ export default function App() {
   const [editName, setEditName] = useState("");
   const [editGroup, setEditGroup] = useState("");
   const [dropped, setDropped] = useState<DroppedSession | null>(null);
+  // tabs shared with the Agent Bridge, owned by the backend
+  const [share, setShare] = useState<ShareState>({ shared: [], acks: [], ack_minutes: 15 });
+
+  useEffect(() => {
+    const pending = [
+      listen<TrustRequest>("rdp-trust-request", e => setTrust(e.payload)),
+      listen<string>("rdp-trust-dismissed", e => setTrust(t => t?.id === e.payload ? null : t)),
+    ];
+    return () => pending.forEach(p => p.then(unlisten => unlisten()));
+  }, []);
+
+  const answerTrust = async (approved: boolean) => {
+    if (!trust) return;
+    const id = trust.id;
+    setTrust(null);
+    await invoke("rdp_trust_respond", { id, approved }).catch(e => setError(String(e)));
+  };
 
   const toggleSaved = useCallback(() => {
     setSavedOpen((o) => {
@@ -215,6 +263,7 @@ export default function App() {
               port: Number(p),
               username: null,
               has_password: false,
+              protocol: "vnc",
               group: null,
             },
             password: null,
@@ -258,34 +307,78 @@ export default function App() {
   useEffect(() => {
     let ws: WebSocket | null = null;
     let raf = 0;
-    let queue: ArrayBuffer[] = [];
+    let queue: { data: ArrayBuffer; received: number }[] = [];
+    const samples = new Map<number, PaintSample>();
+    let sampleStart = performance.now();
+    let queuedBytes = 0;
+    let retry = 0;
     let disposed = false;
 
     const paint = () => {
       raf = 0;
       const ops = queue;
       queue = [];
-      for (const buf of ops) {
+      queuedBytes = 0;
+      for (const { data: buf, received } of ops) {
         const id = new DataView(buf).getUint32(1, true);
         const canvas = canvasRefs.current.get(id);
         const ctx = canvas?.getContext("2d");
-        if (canvas && ctx) applyOp(canvas, ctx, buf, id, onResizeRef.current);
+        if (canvas && ctx) {
+          const start = performance.now();
+          try { applyOp(canvas, ctx, buf, id, onResizeRef.current); }
+          catch { queue = []; queuedBytes = 0; ws?.close(); break; }
+          if (new DataView(buf).getUint8(0) === OP_ATOMIC_RECTS) {
+            const sample = samples.get(id) ?? { id, periodMs: 0, updates: 0, paintMs: 0, maxQueueMs: 0 };
+            sample.updates++;
+            sample.paintMs += performance.now() - start;
+            sample.maxQueueMs = Math.max(sample.maxQueueMs, start - received);
+            samples.set(id, sample);
+          }
+        }
       }
     };
 
-    invoke<string>("frame_endpoint").then((url) => {
+    const open = () => invoke<string>("frame_endpoint").then((url) => {
       if (disposed) return;
       ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
+      ws.onopen = () => {
+        const sessionId = activeIdRef.current;
+        if (sessionId != null) {
+          invoke("request_update", { sessionId, incremental: false }).catch(() => {});
+        }
+      };
       ws.onmessage = (e) => {
-        queue.push(e.data as ArrayBuffer);
+        const data = e.data as ArrayBuffer;
+        if (data.byteLength < 5 || queuedBytes + data.byteLength > 64 * 1024 * 1024) {
+          queue = []; queuedBytes = 0; ws?.close(); return;
+        }
+        queuedBytes += data.byteLength;
+        queue.push({ data, received: performance.now() });
         if (!raf) raf = requestAnimationFrame(paint);
       };
-    });
+      ws.onclose = () => {
+        queue = []; queuedBytes = 0;
+        if (!disposed) retry = window.setTimeout(open, 500);
+      };
+    }).catch(() => { if (!disposed) retry = window.setTimeout(open, 1000); });
+    open();
+    const metricsTimer = window.setInterval(() => {
+      const now = performance.now();
+      for (const sample of samples.values()) {
+        sample.periodMs = now - sampleStart;
+        window.dispatchEvent(new CustomEvent("seance-paint-stats", { detail: { ...sample } }));
+        sample.updates = 0; sample.paintMs = 0; sample.maxQueueMs = 0;
+        if (!canvasRefs.current.has(sample.id)) samples.delete(sample.id);
+      }
+      sampleStart = now;
+    }, 1000);
 
     return () => {
       disposed = true;
       if (raf) cancelAnimationFrame(raf);
+      clearTimeout(retry);
+      clearInterval(metricsTimer);
       ws?.close();
     };
   }, []);
@@ -295,6 +388,7 @@ export default function App() {
     const subs: Promise<UnlistenFn>[] = [
       listen<{ id: number; reason: string }>("rfb-disconnected", (e) => {
         const { id, reason } = e.payload;
+        invoke("disconnect", { id }).catch(() => {});
         canvasRefs.current.delete(id);
         setSessions((ss) => {
           const gone = ss.find((s) => s.id === id);
@@ -305,6 +399,8 @@ export default function App() {
               username: gone.username,
               name: gone.name,
               reason,
+              protocol: gone.protocol, width: gone.width, height: gone.height,
+              rdp_auth: gone.rdp_auth,
             });
           }
           const next = ss.filter((s) => s.id !== id);
@@ -320,7 +416,45 @@ export default function App() {
       listen("rfb-cut-text", () => {
         showToast("Remote clipboard copied");
       }),
+      listen<ShareState>("agent-share-changed", (e) => setShare(e.payload)),
+      // an approved open_saved_host: add the tab without taking focus (the
+      // promote effect below focuses it only if nothing else is open)
+      listen<{
+        id: number;
+        info: ServerInfo;
+        host: string;
+        port: number;
+        username: string | null;
+        protocol: Protocol;
+        rdp_auth?: RdpAuth;
+      }>("agent-session-opened", (e) => {
+        const o = e.payload;
+        setSessions((ss) =>
+          ss.some((s) => s.id === o.id)
+            ? ss
+            : [
+                ...ss,
+                {
+                  protocol: o.protocol,
+                  rdp_auth: o.rdp_auth,
+                  id: o.id,
+                  host: o.host,
+                  port: o.port,
+                  username: o.username,
+                  name: o.info.name,
+                  width: o.info.width,
+                  height: o.info.height,
+                  security: o.info.security,
+                  encrypted: o.info.encrypted,
+                },
+              ],
+        );
+        showToast(`An agent opened ${o.info.name || o.host} in a background tab`);
+      }),
     ];
+    invoke<ShareState>("agent_share_state")
+      .then((st) => st && setShare(st))
+      .catch(() => {});
     return () => subs.forEach((s) => s.then((f) => f()));
   }, [showToast]);
 
@@ -332,21 +466,27 @@ export default function App() {
       pw: string,
       savePassword: boolean,
       grp?: string,
+      options: ConnectionOptions = { protocol: "vnc" },
+      cardConsent = false,
     ) => {
       setError("");
       setQuip(randomQuip());
       setConnecting(true);
       try {
         const res = await invoke<{ id: number; info: ServerInfo }>("connect", {
+          ...options,
+          rdpAuth: options.rdp_auth ?? "password",
+          smartcardConsent: cardConsent,
           host: h,
-          port: parseInt(p, 10) || 5900,
+          port: Number(p),
           username: user || null,
-          password: pw || null,
+          password: options.rdp_auth === "smartcard" ? null : pw || null,
         });
         const s: Session = {
+          ...options,
           id: res.id,
           host: h,
-          port: parseInt(p, 10) || 5900,
+          port: Number(p),
           username: user || null,
           name: res.info.name,
           width: res.info.width,
@@ -364,9 +504,10 @@ export default function App() {
         // (password only when asked — it goes to the OS credential store)
         invoke<SavedHost[]>("hosts_save", {
           entry: {
+            ...options,
             name: res.info.name || h,
             host: h,
-            port: parseInt(p, 10) || 5900,
+            port: Number(p),
             username: user || null,
             has_password: false,
             // empty means "leave as-is" — an existing entry keeps its folder
@@ -388,19 +529,35 @@ export default function App() {
   const connectSaved = useCallback(
     async (s: SavedHost) => {
       setHost(s.host);
+      setProtocol(s.protocol);
+      setRdpAuth(s.rdp_auth ?? "password");
+      setSmartcardConsent(false);
+      if (s.width && s.height) setDesktopSize(`${s.width}x${s.height}`);
       setPort(String(s.port));
       setUsername(s.username ?? "");
+      if (s.protocol === "rdp" && s.rdp_auth === "smartcard") {
+        setPassword(""); setAdding(true); setError("");
+        return;
+      }
+      if (s.protocol === "rdp" && !s.has_password) {
+        setPassword("");
+        setAdding(true);
+        setError("Enter the account password to connect to this RDP host.");
+        return;
+      }
       if (s.has_password) {
         setError("");
         setQuip(randomQuip());
         setConnecting(true);
         try {
           const res = await invoke<{ id: number; info: ServerInfo }>("connect_stored", {
+            protocol: s.protocol, width: s.width, height: s.height,
             host: s.host,
             port: s.port,
             username: s.username,
           });
           const session: Session = {
+            protocol: s.protocol,
             id: res.id,
             host: s.host,
             port: s.port,
@@ -426,20 +583,20 @@ export default function App() {
       }
       const pw = password;
       setPassword("");
-      doConnect(s.host, String(s.port), s.username ?? "", pw, false);
+      doConnect(s.host, String(s.port), s.username ?? "", pw, false, undefined, s);
     },
     [password, doConnect, showToast],
   );
 
   const deleteSaved = useCallback((s: SavedHost) => {
-    invoke<SavedHost[]>("hosts_delete", { host: s.host, port: s.port })
+    invoke<SavedHost[]>("hosts_delete", { host: s.host, port: s.port, protocol: s.protocol })
       .then(setSavedHosts)
       .catch(() => {});
   }, []);
 
   const chipFor = (s: SavedHost) => (
     <button
-      key={`${s.host}:${s.port}`}
+      key={`${s.protocol}:${s.host}:${s.port}`}
       type="button"
       className="chip"
       title={`${s.host}:${s.port}${s.username ? ` as ${s.username}` : ""}${
@@ -447,7 +604,7 @@ export default function App() {
       }`}
       onClick={() => connectSaved(s)}
     >
-      {s.name || s.host}
+      {s.protocol.toUpperCase()} · {s.name || s.host}
       {s.has_password && <span className="chip-key">🔑</span>}
       <span
         className="chip-edit"
@@ -482,6 +639,7 @@ export default function App() {
     if (!editing) return;
     invoke<SavedHost[]>("hosts_update_meta", {
       host: editing.host,
+      protocol: editing.protocol,
       port: editing.port,
       name: editName,
       group: editGroup,
@@ -497,16 +655,24 @@ export default function App() {
     if (!dropped) return;
     const d = dropped;
     setDropped(null);
+    if (d.rdp_auth === "smartcard") {
+      setHost(d.host); setPort(String(d.port)); setProtocol("rdp");
+      setUsername(d.username ?? ""); setRdpAuth("smartcard");
+      setSmartcardConsent(false); setPassword(""); setAdding(true);
+      return;
+    }
     setError("");
     setQuip(randomQuip());
     setConnecting(true);
     try {
       const res = await invoke<{ id: number; info: ServerInfo }>("connect_stored", {
+        protocol: d.protocol, width: d.width, height: d.height,
         host: d.host,
         port: d.port,
         username: d.username,
       });
       const session: Session = {
+        protocol: d.protocol,
         id: res.id,
         host: d.host,
         port: d.port,
@@ -612,7 +778,7 @@ export default function App() {
       const ks = eventToKeysym(e);
       if (ks !== null) {
         e.preventDefault();
-        invoke("send_key", { sessionId: activeId, keysym: ks, down: true }).catch(() => {});
+        invoke("send_key", { sessionId: activeId, keysym: ks, code: e.code, down: true }).catch(() => {});
       }
     };
     const up = (e: KeyboardEvent) => {
@@ -620,14 +786,18 @@ export default function App() {
       const ks = eventToKeysym(e);
       if (ks !== null) {
         e.preventDefault();
-        invoke("send_key", { sessionId: activeId, keysym: ks, down: false }).catch(() => {});
+        invoke("send_key", { sessionId: activeId, keysym: ks, code: e.code, down: false }).catch(() => {});
       }
     };
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
+    const release = () => { invoke("release_input", { sessionId: activeId }).catch(() => {}); };
+    window.addEventListener("blur", release);
     return () => {
       window.removeEventListener("keydown", down);
       window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", release);
+      release();
     };
   }, [activeId, showForm, typeClipboard]);
 
@@ -664,6 +834,11 @@ export default function App() {
               title={`${s.host} — ${s.name}`}
             >
               <span className="tab-label">{s.name || s.host}</span>
+              {share.shared.includes(s.id) && (
+                <span className="tab-agent" title="Shared with agents">
+                  agent
+                </span>
+              )}
               <button
                 className="tab-close"
                 onClick={(e) => {
@@ -689,8 +864,11 @@ export default function App() {
             </button>
           )}
         </div>
-        {activeSession && !showForm && (
-          <div className="toolbar-right">
+        <div className="toolbar-right">
+          {activeSession && !showForm && (
+            <>
+            {activeSession.protocol === "rdp" && <RdpPerformance sessionId={activeSession.id} />}
+            {activeSession.protocol === "rdp" && <RdpAudio key={activeSession.id} sessionId={activeSession.id} />}
             <SecurityBadge session={activeSession} />
             <button className="btn" onClick={typeClipboard} title="Ctrl+Shift+V">
               Paste as keystrokes
@@ -708,12 +886,17 @@ export default function App() {
             <button className="btn" onClick={sendCtrlAltDel}>
               Ctrl+Alt+Del
             </button>
-            <AgentPanel sessions={sessions} activeId={activeId} />
+            </>
+          )}
+          {/* always mounted: it owns the consent prompts, which must show on
+              the connect screen too or agent calls time out unseen */}
+          <AgentPanel sessions={sessions} activeId={activeId} share={share} />
+          {activeSession && !showForm && (
             <button className="btn btn-danger" onClick={() => closeTab(activeSession.id)}>
               Disconnect
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </header>
 
       <main className="viewport" onContextMenu={(e) => e.preventDefault()}>
@@ -749,10 +932,43 @@ export default function App() {
                     if (host) {
                       const pw = password;
                       setPassword("");
-                      doConnect(host, port, username, pw, remember, group);
+                      const [width, height] = desktopSize.split("x").map(Number);
+                      doConnect(host.trim(), port, username, smartcardMode ? "" : pw,
+                        !smartcardMode && remember, group, { protocol, width, height,
+                          rdp_auth: protocol === "rdp" ? rdpAuth : "password" }, smartcardMode && smartcardConsent);
+                      setSmartcardConsent(false);
                     }
                   }}
                 >
+                  <label>
+                    Protocol
+                    <select aria-label="Protocol" value={protocol} onChange={e => {
+                      const next = e.target.value as Protocol;
+                      setProtocol(next);
+                      setPort(next === "rdp" ? "3389" : "5900");
+                    }}>
+                      <option value="vnc">VNC / Apple Screen Sharing</option>
+                      <option value="rdp">RDP (TLS + NLA)</option>
+                    </select>
+                  </label>
+                  {protocol === "rdp" && <label>
+                    Authentication
+                    <select aria-label="Authentication" value={rdpAuth} onChange={e => {
+                      setRdpAuth(e.target.value as RdpAuth); setPassword("");
+                    }}>
+                      <option value="password">Account password</option>
+                      <option value="smartcard" disabled={!smartcardSupported}>Smartcard (experimental)</option>
+                    </select>
+                  </label>}
+                  {protocol === "rdp" && <label>
+                    Desktop resolution
+                    <select aria-label="Desktop resolution" value={desktopSize} onChange={e => setDesktopSize(e.target.value)}>
+                      <option value="1920x1080">1920 x 1080</option>
+                      <option value="2560x1440">2560 x 1440</option>
+                      <option value="3840x2160">3840 x 2160 (4K, 16:9)</option>
+                      <option value="3840x2400">3840 x 2400 (16:10)</option>
+                    </select>
+                  </label>}
                   <label>
                     Host
                     <input
@@ -769,7 +985,8 @@ export default function App() {
                       <input
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
-                        placeholder="macOS hosts only"
+                        placeholder={protocol === "rdp" ? "HOST\\username or user@domain" : "macOS hosts only"}
+                        required={protocol === "rdp" && !smartcardMode}
                         spellCheck={false}
                         autoComplete="off"
                       />
@@ -778,20 +995,31 @@ export default function App() {
                       Port
                       <input
                         value={port}
+                        type="number"
+                        min={1}
+                        max={65535}
+                        required
                         onChange={(e) => setPort(e.target.value)}
                         inputMode="numeric"
                       />
                     </label>
                   </div>
-                  <label>
+                  {!smartcardMode && <label>
                     Password
                     <input
                       type="password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="optional"
+                      placeholder={protocol === "rdp" ? "Account password, not Windows Hello PIN" : "optional"}
+                      required={protocol === "rdp"}
                     />
-                  </label>
+                  </label>}
+                  {smartcardMode && <label className="smartcard-consent">
+                    <input type="checkbox" required checked={smartcardConsent}
+                      onChange={e => setSmartcardConsent(e.target.checked)} />
+                    <span>Allow {host || "this host"} to use local smartcards for this session.
+                    RDP delegates the PIN over the encrypted connection. The PIN is not saved.</span>
+                  </label>}
                   <label>
                     Group
                     <input
@@ -807,14 +1035,14 @@ export default function App() {
                       <option key={g} value={g} />
                     ))}
                   </datalist>
-                  <label className="remember">
+                  {!smartcardMode && <label className="remember">
                     <input
                       type="checkbox"
                       checked={remember}
                       onChange={(e) => setRemember(e.target.checked)}
                     />
                     Remember password (stored in the OS credential store)
-                  </label>
+                  </label>}
                   <button
                     className="btn btn-primary btn-wide"
                     type="submit"
@@ -828,6 +1056,7 @@ export default function App() {
                     </button>
                   )}
                   {error && <p className="error">{error}</p>}
+                  {protocol === "rdp" && <button type="button" className="btn btn-wide" disabled={!host} onClick={() => setResetTrust(true)}>Reset RDP host trust...</button>}
                   {savedHosts.length > 0 && (
                     <div className="saved">
                       <button type="button" className="saved-header" onClick={toggleSaved}>
@@ -879,6 +1108,33 @@ export default function App() {
         )}
       </main>
 
+      {trust && <div className="modal-backdrop">
+        <div className="modal trust-modal" role="dialog" aria-modal="true" aria-labelledby="rdp-trust-title">
+          <h3 id="rdp-trust-title">Trust this RDP host key?</h3>
+          <p>{trust.host}:{trust.port}</p>
+          <p className="modal-hint">Compare this SHA-256 public-key fingerprint with the host through a trusted channel. First-use trust cannot identify an impostor by itself. Credentials have not been sent.</p>
+          <code className="trust-fingerprint">{trust.fingerprint}</code>
+          <p className="modal-hint">Trust is saved in the OS credential store. Certificate renewal with the same key is accepted; a changed key blocks connection. CA and certificate-expiry checks are not used in this mode.</p>
+          <div className="modal-actions">
+            <button autoFocus className="btn" onClick={() => answerTrust(false)}>Reject</button>
+            <button className="btn btn-primary" onClick={() => answerTrust(true)}>Trust and connect</button>
+          </div>
+        </div>
+      </div>}
+      {resetTrust && <div className="modal-backdrop">
+        <div className="modal" role="dialog" aria-modal="true" aria-labelledby="rdp-reset-title">
+          <h3 id="rdp-reset-title">Reset RDP trust for {host}:{port}?</h3>
+          <p className="modal-hint">Only reset after independently verifying a host key change. The next connection will require fingerprint confirmation. Saved passwords are not changed.</p>
+          <div className="modal-actions">
+            <button autoFocus className="btn" onClick={() => setResetTrust(false)}>Cancel</button>
+            <button className="btn btn-danger" onClick={async () => {
+              setResetTrust(false);
+              try { await invoke("rdp_forget_trust", { host: host.trim(), port: Number(port) }); showToast("RDP host trust reset"); }
+              catch (e) { setError(String(e)); }
+            }}>Reset trust</button>
+          </div>
+        </div>
+      </div>}
       {pasteOpen && (
         <div className="modal-backdrop" onClick={() => setPasteOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>

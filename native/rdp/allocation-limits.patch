@@ -1,0 +1,40 @@
+diff --git a/channels/drdynvc/client/drdynvc_main.c b/channels/drdynvc/client/drdynvc_main.c
+--- a/channels/drdynvc/client/drdynvc_main.c
++++ b/channels/drdynvc/client/drdynvc_main.c
+@@ -949,5 +949,7 @@ static UINT dvcman_receive_channel_data_first(DVCMAN_CHANNEL* channel, UINT32 length)
+ 	WINPR_ASSERT(channel);
+ 	WINPR_ASSERT(channel->dvcman);
++	if (length > 48u * 1024 * 1024)
++		return ERROR_INVALID_DATA;
+ 	if (channel->dvc_data)
+ 		Stream_Release(channel->dvc_data);
+ 
+@@ -1691,6 +1693,8 @@ static UINT drdynvc_virtual_channel_event_data_received(drdynvcPlugin* drdynvc, void* pData,
+ 	wStream* data_in = nullptr;
+ 
+ 	WINPR_ASSERT(drdynvc);
++	if (totalLength > 48u * 1024 * 1024 || dataLength > 48u * 1024 * 1024)
++		return ERROR_INVALID_DATA;
+ 	if ((dataFlags & CHANNEL_FLAG_SUSPEND) || (dataFlags & CHANNEL_FLAG_RESUME))
+ 	{
+ 		return CHANNEL_RC_OK;
+@@ -1713,5 +1717,7 @@
+ 
+-	if (!Stream_EnsureRemainingCapacity(data_in, dataLength))
++	if (Stream_GetPosition(data_in) > 48u * 1024 * 1024 ||
++	    dataLength > 48u * 1024 * 1024 - Stream_GetPosition(data_in) ||
++	    !Stream_EnsureRemainingCapacity(data_in, dataLength))
+ 	{
+ 		WLog_Print(drdynvc->log, WLOG_ERROR, "Stream_EnsureRemainingCapacity failed!");
+ 		Stream_Release(drdynvc->data_in);
+diff --git a/libfreerdp/codec/zgfx.c b/libfreerdp/codec/zgfx.c
+--- a/libfreerdp/codec/zgfx.c
++++ b/libfreerdp/codec/zgfx.c
+@@ -456,5 +456,7 @@
+ 		Stream_Read_UINT16(stream, segmentCount);     /* segmentCount (2 bytes) */
+ 		Stream_Read_UINT32(stream, uncompressedSize); /* uncompressedSize (4 bytes) */
++		if (uncompressedSize > 64u * 1024 * 1024)
++			goto fail;
+ 
+ 		for (segmentNumber = 0; segmentNumber < segmentCount; segmentNumber++)
+ 		{
