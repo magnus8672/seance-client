@@ -47,6 +47,90 @@ Security stance:
 Compatibility mode may be useful and responsible, but it is not the place to
 promise guarantees the underlying protocol cannot keep.
 
+## RDP Compatibility
+
+Direct RDP requires TLS 1.2 or newer and NLA. Host-key TOFU is checked before
+CredSSP sends credentials. Seance hashes DER SubjectPublicKeyInfo and stores
+explicitly accepted keys in the OS credential store under the endpoint name
+and port. Certificate renewal with the same public key is accepted. Key changes
+block authentication until the operator independently verifies and explicitly
+resets trust. There is no silent downgrade or global certificate-ignore option.
+
+This is public-key trust, not organizational PKI validation: CA chain, certificate
+hostname, expiry, and revocation are not checked. First contact can still be
+intercepted unless the operator compares fingerprints through a trusted channel.
+Clipboard,
+drive, printer, microphone, and file redirection are not enabled. Smartcard
+redirection is opt-in only in the experimental Windows native mode below. Agent
+consent, shared-tab scoping, and audit rules are unchanged. Detailed resource
+bounds and remaining qualification work are in `CODEBASE_GUIDE.md`.
+RDP local pixel publications are capped at 40 MiB and 640 rectangles within the
+existing 64 MiB delivery budgets. The renderer validates the complete batch
+before modifying the canvas. Performance samples contain counts/timings only,
+not pixels, credentials, or input contents, and are not persisted.
+
+The opt-in Windows `rdp-freerdp` backend uses the same SPKI trust decision before
+NLA via FreeRDP's external certificate callback. Gateway/redirect certificate
+handoffs are rejected; unrelated device channels are disabled. It adds native
+C/OpenH264 parsing in the client process, with documented DVC/ZGFX/surface/cache
+caps, not a whole-process resource guarantee. This evaluation path is not yet
+enterprise-qualified or a replacement for dependency fuzzing/process isolation.
+See `native/rdp/README.md` for pinned source, patches and release gates.
+
+The Windows FreeRDP build adds output-only `rdpsnd` audio over the existing
+encrypted RDP connection, not a new port or unencrypted audio path. Only the
+foreground tab can play; per-session mute is backend-owned and sharing a
+background tab with agents does not enable sound. Mute transfer is polled at 100 ms and the
+playback queue is capped at 250 ms, so tab changes are not an instantaneous
+silence guarantee. Static audio reassembly is capped at 128 KiB and 32 queued
+messages; local output has 16 fixed buffers. Audio never reaches renderer PCM,
+Agent Bridge, recording files or content logs. The default IronRDP build still
+has no audio. Device failure isolation, driver shutdown and hostile-audio testing
+remain qualification work, not an enterprise-readiness claim.
+The local statistics panel receives atomic audio counts, negotiated format,
+mute/volume and numeric device errors, never PCM samples or waveform data.
+Counters are diagnostic only and grant no session or Agent Bridge authority.
+Windows audio also requires the `rdpdr` control handshake. The client configures
+zero devices for password sessions and compiles out drive, printer and
+serial/parallel backends. Only explicitly approved smartcard sessions add one
+smartcard device. Its reassembly is limited to 64 KiB per message and 32
+queued messages with fragment-length checks; these are not whole-process bounds.
+
+### Experimental Smartcard Authentication
+
+Windows FreeRDP smartcard mode combines initial NLA authentication with session
+smartcard redirection. Backend validation requires native support, a DNS FQDN,
+fresh explicit consent and no password argument. Saved profiles store only
+the authentication mode, never consent or a PIN; switching a saved profile to
+smartcard removes its stored password. Reconnect returns to the consent form.
+Ordinary password sessions retain zero redirected devices.
+
+Host SPKI verification precedes the native certificate chooser/PIN callback.
+The PIN stays out of webview IPC, MCP, settings and application content logs.
+Temporary dialog storage is zeroed and no save option is offered. FreeRDP and
+Windows still hold transient authentication material; this is not a proof that
+every third-party copy is immediately erased. Classic CredSSP delegates the
+PIN to the verified remote host over encryption. Hardware private keys are not
+exported. Smartcard emulation/private-key-file authentication is disabled.
+
+The adapter explicitly loads Windows SSPI from System32 and requests only the
+Kerberos authentication package. No password/NTLM fallback is intended; actual
+negotiation and failures must be verified in the lab, not inferred from settings.
+The Windows account certificate/CA validation is distinct from Seance's RDP
+transport-key TOFU, which still does not validate organizational PKI.
+
+Permission covers local smartcard redirection, not just one selected reader or
+remote application. A compromised trusted host can issue card operations.
+Background tabs retain access until disconnected. Native smartcard request
+queues/outstanding operations are capped at 32 each, contexts at 16, reader-state
+arrays at 128 and selected remote-requested buffers at 64 KiB. These are targeted
+caps, not complete native-memory, CPU, driver, or card-operation isolation.
+Native dialogs/driver calls cannot be forcibly deadlined; canceled sessions
+cannot proceed after dialogs return, but users may need to dismiss the dialog.
+Dependency fuzzing, teardown under blocked driver calls and live authentication
+qualification remain open. See `RDP_SMARTCARD_LAB.md`. No custom
+credential provider, FIDO2 or Windows Hello flow is introduced.
+
 ## Agent Bridge Rules
 
 The Agent Bridge is a supervised administration interface. It must never become
@@ -57,13 +141,25 @@ Required properties:
 - The MCP endpoint binds locally by default and must not be network-exposed by
   accident.
 - Bearer tokens stay out of renderer state whenever possible.
-- Tool calls are scoped to the active or explicitly pinned session.
+- Tool calls are scoped to the active session, or to sessions the operator
+  explicitly shares. With several shared, the agent must name its target; the
+  bridge never guesses, and never matches a name the remote server supplies.
+- An agent may open a new session only to an operator-saved host, only after
+  the operator approves the resolved host (or allow-lists the tool), and never
+  under blanket autonomous consent. Stored credentials go from the OS
+  credential store to the handshake without reaching the agent or the renderer.
+  Hosts that need fresh operator input (smartcard sign-in, RDP without a saved
+  password) are refused.
 - Ask-every-call is the default consent mode.
 - Allow-list and autonomous modes are explicit operator choices, scoped to the
   current session posture.
 - Autonomous permission must not silently persist across app restarts.
 - Background actions require backend-enforced acknowledgement when the operator
-  is not watching the target tab.
+  is not watching the target tab. It is per tab, time-limited (15 minutes by
+  default, at most 24 hours), held in memory only, and cleared when the tab is
+  unshared or its session drops.
+- Each MCP session is labelled separately, and audit lines record which agent
+  acted and whether policy or the operator approved the call.
 - Every tool call emits live activity and an audit entry.
 - Sensitive free-text arguments are redacted before they hit the audit log.
 - Audit entries are hash-chained so tampering is detectable.
@@ -75,7 +171,8 @@ When adding a new Agent Bridge tool, answer these questions before writing code:
 - Should it ever be eligible for allow-list mode?
 - What exact arguments and result fields are safe to audit?
 - What must be redacted, summarized, or omitted?
-- Does it act on the active session, the pinned session, or a named resource?
+- Does it act on one shared session (and so take a `target`), read bridge
+  metadata, or widen what agents can reach?
 - What should happen if the target is backgrounded?
 - What user-visible activity should appear while it runs?
 - What are the timeout, size, and rate limits?

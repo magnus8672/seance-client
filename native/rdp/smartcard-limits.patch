@@ -1,0 +1,71 @@
+diff --git a/channels/smartcard/client/smartcard_main.c b/channels/smartcard/client/smartcard_main.c
+--- a/channels/smartcard/client/smartcard_main.c
++++ b/channels/smartcard/client/smartcard_main.c
+@@ -363,3 +363,9 @@
+-	uintptr_t key = (uintptr_t)irp->CompletionId + 1;
+-
+-	if (!ListDictionary_Add(smartcard->rgOutstandingMessages, (void*)key, irp))
++	uintptr_t key = (uintptr_t)irp->CompletionId + 1;
++	if (ListDictionary_Count(smartcard->rgOutstandingMessages) >= 32)
++	{
++		irp->Discard(irp);
++		*handled = TRUE;
++		return ERROR_INVALID_DATA;
++	}
++
++	if (!ListDictionary_Add(smartcard->rgOutstandingMessages, (void*)key, irp))
+@@ -599,1 +605,6 @@
+-	if (!MessageQueue_Post(smartcard->IrpQueue, nullptr, 0, (void*)irp, nullptr))
++	if (MessageQueue_Size(smartcard->IrpQueue) >= 32)
++	{
++		irp->Discard(irp);
++		return ERROR_INVALID_DATA;
++	}
++	if (!MessageQueue_Post(smartcard->IrpQueue, nullptr, 0, (void*)irp, nullptr))
+diff --git a/libfreerdp/utils/smartcard_call.c b/libfreerdp/utils/smartcard_call.c
+--- a/libfreerdp/utils/smartcard_call.c
++++ b/libfreerdp/utils/smartcard_call.c
+@@ -110,2 +110,4 @@
+-	EstablishContext_Call* call = &operation->call.establishContext;
+-	LONG status = ret.ReturnCode =
++	EstablishContext_Call* call = &operation->call.establishContext;
++	if (HashTable_Count(smartcard->rgSCardContextList) >= 16)
++		return SCARD_E_NO_MEMORY;
++	LONG status = ret.ReturnCode =
+@@ -757,1 +759,3 @@
+-			ret.pbData = malloc(call->Common.cbDataLen);
++			if (call->Common.cbDataLen > 65536)
++				return SCARD_E_INVALID_PARAMETER;
++			ret.pbData = malloc(call->Common.cbDataLen);
+@@ -1470,1 +1474,3 @@
+-	ret.pvOutBuffer = (BYTE*)malloc(call->cbOutBufferSize);
++	if (call->cbOutBufferSize > 65536)
++		return SCARD_E_INVALID_PARAMETER;
++	ret.pvOutBuffer = (BYTE*)malloc(call->cbOutBufferSize);
+@@ -1509,1 +1515,3 @@
+-			ret.pbAttr = (BYTE*)malloc(cbAttrLen);
++			if (cbAttrLen > 65536)
++				return SCARD_E_INVALID_PARAMETER;
++			ret.pbAttr = (BYTE*)malloc(cbAttrLen);
+@@ -1683,1 +1691,3 @@
+-	const size_t outMaxLen = MAX(2048, operation->outputBufferLength);
++	if (operation->outputBufferLength > 65536)
++		return SCARD_E_INVALID_PARAMETER;
++	const size_t outMaxLen = MAX(2048, operation->outputBufferLength);
+diff --git a/libfreerdp/utils/smartcard_pack.c b/libfreerdp/utils/smartcard_pack.c
+--- a/libfreerdp/utils/smartcard_pack.c
++++ b/libfreerdp/utils/smartcard_pack.c
+@@ -2653,2 +2653,4 @@
+-	LPSCARD_READERSTATEA rgReaderStates =
+-	    (LPSCARD_READERSTATEA)calloc(cReaders, sizeof(SCARD_READERSTATEA));
++	if (cReaders > 128)
++		return STATUS_INVALID_PARAMETER;
++	LPSCARD_READERSTATEA rgReaderStates =
++	    (LPSCARD_READERSTATEA)calloc(cReaders, sizeof(SCARD_READERSTATEA));
+@@ -2733,2 +2735,4 @@
+-	LPSCARD_READERSTATEW rgReaderStates =
+-	    (LPSCARD_READERSTATEW)calloc(cReaders, sizeof(SCARD_READERSTATEW));
++	if (cReaders > 128)
++		return STATUS_INVALID_PARAMETER;
++	LPSCARD_READERSTATEW rgReaderStates =
++	    (LPSCARD_READERSTATEW)calloc(cReaders, sizeof(SCARD_READERSTATEW));

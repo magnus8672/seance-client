@@ -1,10 +1,10 @@
 //! Agent Bridge (agentless).
 //!
 //! Exposes a local MCP *server* so any MCP-speaking assistant (Claude Code,
-//! Claude Desktop, Codex, …) can observe and drive the user's *current*
-//! authenticated session. It is built entirely on primitives the client
-//! already has — framebuffer screenshot and the input path — so it works
-//! against any VNC server with no host install.
+//! Claude Desktop, Codex, …) can observe and drive the user's authenticated
+//! sessions. It is built entirely on primitives the client already has —
+//! framebuffer screenshot and the input path — so it works against any VNC or
+//! RDP host with no host install.
 //!
 //! Security is architecture here, not settings:
 //!   - **Local-only transport.** Binds 127.0.0.1 on a stable port (falling
@@ -19,10 +19,28 @@
 //!     panel, so the human watches the work in real time.
 //!   - **Append-only audit.** Every invocation is written to `agent-audit.jsonl`
 //!     (timestamp, agent, tool, args, decision, result).
-//!   - **Session scoping.** Tools reach only the session AppState currently
-//!     holds — the agent cannot address a host the user isn't connected to.
+//!   - **Session scoping.** Tools reach only tabs the operator shared with
+//!     agents, or the tab being viewed when none is shared. With several
+//!     shared, every call must name its `target`; the bridge never guesses.
+//!     An agent can open a new session only to an operator-saved host, and
+//!     only with the operator's approval (or an explicit allow-list entry).
+//!   - **Per-agent attribution.** Each MCP session gets its own
+//!     `Mcp-Session-Id`, so prompts, the feed and the audit log name the agent.
 
 mod keys;
+mod target;
+
+pub use target::{label as tab_label, resolve as resolve_target, TabInfo};
+
+/// The tab a call resolved to.
+pub struct Target {
+    pub tab: u32,
+    pub session: crate::session::SessionHandle,
+    /// Operator-facing name: saved-host name, else `host:port`.
+    pub label: String,
+    /// The operator isn't viewing this tab.
+    pub background: bool,
+}
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -30,7 +48,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -121,9 +139,75 @@ pub enum ConsentMode {
     Autonomous,
 }
 
-/// How long an operator's "I accept background autonomous actions"
-/// acknowledgement stays valid before it must be re-armed.
-const BG_ACK_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long an operator's "I accept unattended actions on this tab"
+/// acknowledgement lasts by default, and the range the setting allows.
+/// Acknowledgements live in memory only, so a restart always asks again.
+pub const DEFAULT_ACK_MINUTES: u32 = 15;
+const MAX_ACK_MINUTES: u32 = 24 * 60;
+
+const MAX_MCP_SESSIONS: usize = 32;
+const MAX_AGENT_NAME: usize = 64;
+
+/// Tools that act on one session's screen or input, and so take a `target`.
+const SESSION_TOOLS: &[&str] = &[
+    "screenshot",
+    "type_text",
+    "key_combo",
+    "move_pointer",
+    "click",
+    "scroll",
+    "get_clipboard",
+    "set_clipboard",
+];
+
+/// Opening a session widens what agents can reach, so blanket autonomous
+/// consent does not cover it: only an explicit allow-list entry does.
+const SCOPE_TOOLS: &[&str] = &["open_saved_host"];
+
+/// Client names keyed by the `Mcp-Session-Id` minted at `initialize`, so two
+/// agents on one bridge get distinct labels. Oldest entries are evicted.
+#[derive(Default)]
+struct McpSessions {
+    order: VecDeque<String>,
+    names: HashMap<String, String>,
+}
+
+impl McpSessions {
+    fn insert(&mut self, id: String, name: String) {
+        if self.order.len() >= MAX_MCP_SESSIONS {
+            if let Some(old) = self.order.pop_front() {
+                self.names.remove(&old);
+            }
+        }
+        self.order.push_back(id.clone());
+        self.names.insert(id, name);
+    }
+
+    /// The agent label for a request's `Mcp-Session-Id`. An id this bridge
+    /// didn't issue (one minted before a restart, say) still gets a distinct
+    /// prefix rather than borrowing another client's name.
+    fn label(&self, id: Option<&str>) -> String {
+        match id {
+            Some(id) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                let name = self.names.get(id).map_or("unknown agent", String::as_str);
+                format!("{name} #{}", &id[..4])
+            }
+            _ => "unknown agent".into(),
+        }
+    }
+}
+
+/// What a call will do once approved.
+enum Plan {
+    /// Act on one session.
+    Session(Target),
+    /// Read bridge metadata (`list_targets`, `list_saved_hosts`).
+    Read,
+    /// Share an already-open tab with agents (`open_saved_host`).
+    ShareExisting { tab: u32, label: String },
+    /// Open a saved host in a new shared tab (`open_saved_host`).
+    Open(crate::settings::SavedHost),
+}
 
 struct Inner {
     endpoint: String,
@@ -132,15 +216,18 @@ struct Inner {
     consent: Mutex<ConsentMode>,
     pending: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     next_id: AtomicU64,
-    /// Identity of the connected agent, captured at `initialize`. Single agent
-    /// at a time — reasonable for a supervised local bridge.
-    agent_name: Mutex<String>,
+    mcp_sessions: Mutex<McpSessions>,
     audit_path: PathBuf,
     audit_tip: Mutex<String>,
     rate: Mutex<RateLimit>,
-    /// Expiry of the operator's acknowledgement for autonomous actions on a
-    /// background (unwatched) tab. Enforced in `decide`, not just the UI.
-    bg_ack_until: Mutex<Option<std::time::Instant>>,
+    /// Per tab, the expiry of the operator's acknowledgement for auto-approved
+    /// actions while that tab is in the background. Enforced in `decide`, not
+    /// just the UI.
+    bg_ack_until: Mutex<HashMap<u32, std::time::Instant>>,
+    ack_minutes: AtomicU32,
+    /// Serializes `open_saved_host`, so two concurrent calls for one host share
+    /// a tab instead of both opening a connection.
+    open_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -173,11 +260,13 @@ impl AgentBridge {
             consent: Mutex::new(ConsentMode::Ask),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
-            agent_name: Mutex::new("unknown agent".into()),
+            mcp_sessions: Mutex::new(McpSessions::default()),
             audit_path,
             audit_tip: Mutex::new(audit_tip),
             rate: Mutex::new(RateLimit::default()),
-            bg_ack_until: Mutex::new(None),
+            bg_ack_until: Mutex::new(HashMap::new()),
+            ack_minutes: AtomicU32::new(DEFAULT_ACK_MINUTES),
+            open_lock: tokio::sync::Mutex::new(()),
         }));
 
         // dev affordance: surface the local endpoint + token so a developer can
@@ -250,18 +339,72 @@ impl AgentBridge {
         }
     }
 
-    /// The operator accepts responsibility for autonomous actions on a tab they
-    /// aren't watching. Arms a time-limited, backend-held acknowledgement that
-    /// `decide` requires — the UI banner is a prompt, this is the enforcement.
-    pub fn accept_background(&self) {
-        *self.0.bg_ack_until.lock().unwrap() = Some(std::time::Instant::now() + BG_ACK_TTL);
-        self.audit_note(
-            "operator accepted responsibility: autonomous agent actions on a pinned background tab (15m)",
-        );
+    pub fn ack_minutes(&self) -> u32 {
+        self.0.ack_minutes.load(Ordering::SeqCst)
     }
 
-    fn bg_ack_valid(&self) -> bool {
-        matches!(*self.0.bg_ack_until.lock().unwrap(), Some(t) if t > std::time::Instant::now())
+    /// Set how long future background acknowledgements last (clamped to
+    /// 1 minute to 24 hours). Audited; returns the value applied.
+    pub fn set_ack_minutes(&self, minutes: u32) -> u32 {
+        let minutes = self.set_ack_minutes_quiet(minutes);
+        self.audit_note(&format!(
+            "operator set unattended-action acknowledgements to last {}",
+            fmt_minutes(minutes)
+        ));
+        minutes
+    }
+
+    /// Apply a persisted duration at startup without an audit line.
+    pub fn set_ack_minutes_quiet(&self, minutes: u32) -> u32 {
+        let minutes = minutes.clamp(1, MAX_ACK_MINUTES);
+        self.0.ack_minutes.store(minutes, Ordering::SeqCst);
+        minutes
+    }
+
+    /// The operator accepts responsibility for auto-approved actions on one
+    /// shared tab while they aren't watching it. Arms a time-limited,
+    /// backend-held acknowledgement that `decide` requires; the UI banner is a
+    /// prompt, this is the enforcement. Returns the expiry in epoch ms.
+    pub fn accept_background(&self, tab: u32, name: &str) -> u64 {
+        let minutes = self.ack_minutes();
+        let ttl = Duration::from_secs(u64::from(minutes) * 60);
+        self.0
+            .bg_ack_until
+            .lock()
+            .unwrap()
+            .insert(tab, std::time::Instant::now() + ttl);
+        self.audit_note(&format!(
+            "operator accepted responsibility: unattended agent actions on background tab {name} ({})",
+            fmt_minutes(minutes)
+        ));
+        now_ms() + ttl.as_millis() as u64
+    }
+
+    /// Unexpired acknowledgements as `(tab, expiry in epoch ms)`.
+    pub fn background_acks(&self) -> Vec<(u32, u64)> {
+        let now = std::time::Instant::now();
+        let wall = now_ms();
+        let mut acks: Vec<(u32, u64)> = self
+            .0
+            .bg_ack_until
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t)| **t > now)
+            .map(|(tab, t)| (*tab, wall + (*t - now).as_millis() as u64))
+            .collect();
+        acks.sort_unstable();
+        acks
+    }
+
+    /// Drop a tab's background acknowledgement when it stops being shared or
+    /// closes, so nothing else can inherit it.
+    pub fn clear_background(&self, tab: u32) {
+        self.0.bg_ack_until.lock().unwrap().remove(&tab);
+    }
+
+    fn bg_ack_valid(&self, tab: u32) -> bool {
+        matches!(self.0.bg_ack_until.lock().unwrap().get(&tab), Some(t) if *t > std::time::Instant::now())
     }
 
     // --- HTTP / JSON-RPC plumbing -------------------------------------------
@@ -320,6 +463,7 @@ impl AgentBridge {
             return write_json(
                 &mut stream,
                 &err_envelope(&Value::Null, -32700, "parse error"),
+                None,
             )
             .await;
         };
@@ -332,15 +476,25 @@ impl AgentBridge {
         let rpc_method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or(json!({}));
 
+        let mut new_session = None;
         let envelope = match rpc_method {
             "initialize" => {
-                if let Some(n) = params
+                let name: String = params
                     .get("clientInfo")
                     .and_then(|c| c.get("name"))
                     .and_then(|n| n.as_str())
-                {
-                    *self.0.agent_name.lock().unwrap() = n.to_string();
-                }
+                    .unwrap_or("unknown agent")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(MAX_AGENT_NAME)
+                    .collect();
+                let sid = format!("{:032x}", rand::random::<u128>());
+                self.0
+                    .mcp_sessions
+                    .lock()
+                    .unwrap()
+                    .insert(sid.clone(), name);
+                new_session = Some(sid);
                 ok_envelope(
                     &id,
                     json!({
@@ -355,118 +509,303 @@ impl AgentBridge {
             }
             "ping" => ok_envelope(&id, json!({})),
             "tools/list" => ok_envelope(&id, json!({ "tools": tool_specs() })),
-            "tools/call" => ok_envelope(&id, self.call_tool(&params).await),
+            "tools/call" => {
+                let agent = self
+                    .0
+                    .mcp_sessions
+                    .lock()
+                    .unwrap()
+                    .label(headers.get("mcp-session-id").map(String::as_str));
+                ok_envelope(&id, self.call_tool(&params, &agent).await)
+            }
             other => err_envelope(&id, -32601, &format!("method not found: {other}")),
         };
 
-        write_json(&mut stream, &envelope).await
+        write_json(&mut stream, &envelope, new_session.as_deref()).await
     }
 
     // --- Tool dispatch -------------------------------------------------------
 
-    async fn call_tool(&self, params: &Value) -> Value {
+    async fn call_tool(&self, params: &Value, agent: &str) -> Value {
         let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
-        let agent = self.0.agent_name.lock().unwrap().clone();
+        let saved = crate::settings::load(&self.0.app).hosts;
 
-        // session scoping: the agent acts on the operator's pinned tab (or the
-        // active tab if none is pinned). `background` = the operator isn't
-        // viewing that tab right now.
-        let Some((tab, session, background)) = self.0.app.state::<crate::AppState>().agent_target()
-        else {
-            let _ = self.0.app.emit(
-                "agent-activity",
-                json!({ "phase": "error", "tool": name, "error": "no session", "ts": now_ms() }),
-            );
-            return tool_error(
-                "no session for the agent — open a host and pin its tab in the Agent Bridge panel",
-            );
+        // Work out what the call would do *before* consent, so the prompt
+        // names the real tab or host and refusals never reach the operator.
+        let plan = match self.plan(name, &args, &saved) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                // open_saved_host for a host that is already open and shared
+                let (tab, label) = self.already_shared(&args, &saved).unwrap_or_default();
+                self.audit(
+                    agent,
+                    name,
+                    &args,
+                    Some(tab),
+                    false,
+                    "no change",
+                    "already shared",
+                );
+                return tool_ok(&format!(
+                    "{label} is already open and shared with agents as tab {tab}; pass target: \"{tab}\""
+                ));
+            }
+            Err(e) => {
+                self.audit(agent, name, &args, None, false, "refused", &e);
+                let _ = self.0.app.emit(
+                    "agent-activity",
+                    json!({ "phase": "error", "agent": agent, "tool": name, "error": e,
+                            "ts": now_ms() }),
+                );
+                return tool_error(&e);
+            }
+        };
+
+        let (tab, background, detail) = match &plan {
+            Plan::Session(t) => (Some(t.tab), t.background, None),
+            Plan::Read => (None, false, None),
+            Plan::ShareExisting { tab, label } => (
+                Some(*tab),
+                false,
+                Some(format!("share your open tab {label} (tab {tab}) with agents")),
+            ),
+            Plan::Open(h) => (
+                None,
+                false,
+                Some(format!(
+                    "open a new {} connection to {} ({}:{}) with its saved credentials, shared with agents",
+                    protocol_name(h.protocol),
+                    display_name(h),
+                    h.host,
+                    h.port
+                )),
+            ),
         };
 
         let _ = self.0.app.emit(
             "agent-activity",
-            json!({ "phase": "requested", "agent": agent, "tool": name, "args": args,
-                    "tab": tab, "background": background, "ts": now_ms() }),
+            json!({ "phase": "requested", "agent": agent, "tool": name, "tab": tab,
+                    "background": background, "detail": detail, "ts": now_ms() }),
         );
 
-        if !self.decide(name, tab, background).await {
-            self.audit(&agent, name, &args, tab, background, "denied", "");
+        let Some(approved_by) = self
+            .decide(agent, name, tab, background, detail.as_deref())
+            .await
+        else {
+            self.audit(agent, name, &args, tab, background, "denied", "");
             let _ = self.0.app.emit(
                 "agent-activity",
-                json!({ "phase": "denied", "tool": name, "tab": tab, "ts": now_ms() }),
+                json!({ "phase": "denied", "agent": agent, "tool": name, "tab": tab,
+                        "ts": now_ms() }),
             );
             return tool_error("denied by operator");
-        }
+        };
 
-        match self.execute(name, &args, &session).await {
+        let (result, tab) = match plan {
+            Plan::Session(t) => {
+                let on = format!("{} (tab {})", t.label, t.tab);
+                (self.execute(name, &args, &t.session, &on).await, tab)
+            }
+            Plan::Read => (self.read_tool(name, &saved), tab),
+            Plan::ShareExisting { tab, label } => {
+                (self.share_existing(tab, &label).await, Some(tab))
+            }
+            Plan::Open(h) => match self.open_saved(&h, &saved).await {
+                Ok((v, opened)) => (Ok(v), Some(opened)),
+                Err(e) => (Err(e), None),
+            },
+        };
+
+        match result {
             Ok(v) => {
-                self.audit(&agent, name, &args, tab, background, "approved", "ok");
+                self.audit(agent, name, &args, tab, background, approved_by, "ok");
                 let _ = self.0.app.emit(
                     "agent-activity",
-                    json!({ "phase": "completed", "tool": name, "tab": tab,
+                    json!({ "phase": "completed", "agent": agent, "tool": name, "tab": tab,
                             "background": background, "ts": now_ms() }),
                 );
                 v
             }
             Err(e) => {
                 self.audit(
-                    &agent,
+                    agent,
                     name,
                     &args,
                     tab,
                     background,
-                    "approved",
+                    approved_by,
                     &format!("error: {e}"),
                 );
                 let _ = self.0.app.emit(
                     "agent-activity",
-                    json!({ "phase": "error", "tool": name, "tab": tab, "error": e, "ts": now_ms() }),
+                    json!({ "phase": "error", "agent": agent, "tool": name, "tab": tab,
+                            "error": e, "ts": now_ms() }),
                 );
                 tool_error(&e)
             }
         }
     }
 
-    async fn decide(&self, tool: &str, tab: u32, background: bool) -> bool {
+    /// Classify a call. `Ok(None)` means `open_saved_host` named a host that
+    /// is already open and shared, so there is nothing to approve.
+    fn plan(
+        &self,
+        name: &str,
+        args: &Value,
+        saved: &[crate::settings::SavedHost],
+    ) -> Result<Option<Plan>, String> {
+        let state = self.0.app.state::<crate::AppState>();
+        match name {
+            "list_targets" | "list_saved_hosts" => Ok(Some(Plan::Read)),
+            "open_saved_host" => {
+                let host = target::find_saved(
+                    saved,
+                    arg_str(args, "name"),
+                    opt_str(args, "group"),
+                    protocol_arg(args)?,
+                )?;
+                agent_openable(host)?;
+                match state.find_tab(&host.host, host.port, host.protocol) {
+                    Some(tab) if state.is_shared(tab) => Ok(None),
+                    Some(tab) => Ok(Some(Plan::ShareExisting {
+                        tab,
+                        label: display_name(host),
+                    })),
+                    None => Ok(Some(Plan::Open(host.clone()))),
+                }
+            }
+            n if SESSION_TOOLS.contains(&n) => {
+                let target = target_arg(args)?;
+                state
+                    .agent_target(target.as_deref(), saved)
+                    .map(|t| Some(Plan::Session(t)))
+            }
+            other => Err(format!("unknown tool: {other}")),
+        }
+    }
+
+    fn already_shared(
+        &self,
+        args: &Value,
+        saved: &[crate::settings::SavedHost],
+    ) -> Option<(u32, String)> {
+        let state = self.0.app.state::<crate::AppState>();
+        let host = target::find_saved(
+            saved,
+            arg_str(args, "name"),
+            opt_str(args, "group"),
+            protocol_arg(args).ok()?,
+        )
+        .ok()?;
+        let tab = state.find_tab(&host.host, host.port, host.protocol)?;
+        Some((tab, display_name(host)))
+    }
+
+    /// The audit decision for an approved call (`approved by policy` or
+    /// `approved by operator`), or `None` when the operator denied it.
+    async fn decide(
+        &self,
+        agent: &str,
+        tool: &str,
+        tab: Option<u32>,
+        background: bool,
+        detail: Option<&str>,
+    ) -> Option<&'static str> {
         let auto = match &*self.0.consent.lock().unwrap() {
-            ConsentMode::Autonomous => true,
+            // opening sessions widens scope: never covered by blanket consent
+            ConsentMode::Autonomous => !SCOPE_TOOLS.contains(&tool),
             ConsentMode::AllowList(set) => set.contains(tool),
             ConsentMode::Ask => false,
         };
-        if auto {
-            // Never auto-approve an action on a tab the operator isn't watching
-            // without a live, backend-held acknowledgement — even in autonomous
-            // or allow-list mode. Otherwise fall through to an explicit prompt.
-            if background && !self.bg_ack_valid() {
-                return self.ask(tool, tab).await;
-            }
-            return true;
+        // Never auto-approve an action on a tab the operator isn't watching
+        // without a live, backend-held acknowledgement for that tab, even in
+        // autonomous or allow-list mode. Otherwise fall through to a prompt.
+        let unattended_ok = !background || tab.is_some_and(|t| self.bg_ack_valid(t));
+        if auto && unattended_ok {
+            return Some("approved by policy");
         }
-        self.ask(tool, tab).await
+        self.ask(agent, tool, tab, detail)
+            .await
+            .then_some("approved by operator")
     }
 
-    async fn ask(&self, tool: &str, tab: u32) -> bool {
+    async fn ask(&self, agent: &str, tool: &str, tab: Option<u32>, detail: Option<&str>) -> bool {
         let id = self.0.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.0.pending.lock().unwrap().insert(id, tx);
         let _ = self.0.app.emit(
             "agent-consent-request",
-            json!({
-                "id": id, "tool": tool, "tab": tab,
-                "agent": self.0.agent_name.lock().unwrap().clone(),
-                "ts": now_ms()
-            }),
+            json!({ "id": id, "tool": tool, "tab": tab, "agent": agent, "detail": detail,
+                    "ts": now_ms() }),
         );
         let approved = matches!(timeout(CONSENT_TIMEOUT, rx).await, Ok(Ok(true)));
         self.0.pending.lock().unwrap().remove(&id);
+        let _ = self.0.app.emit("agent-consent-closed", json!({ "id": id }));
         approved
+    }
+
+    /// Tools that read bridge metadata rather than a remote screen.
+    fn read_tool(&self, name: &str, saved: &[crate::settings::SavedHost]) -> Result<Value, String> {
+        let state = self.0.app.state::<crate::AppState>();
+        match name {
+            "list_targets" => Ok(list_targets(&state.agent_tabs(), saved)),
+            "list_saved_hosts" => Ok(list_saved_hosts(saved)),
+            other => Err(format!("unknown tool: {other}")),
+        }
+    }
+
+    /// Approved `open_saved_host` for a host whose tab the operator already
+    /// has open: share that tab instead of opening a second connection.
+    async fn share_existing(&self, tab: u32, label: &str) -> Result<Value, String> {
+        let state = self.0.app.state::<crate::AppState>();
+        if state.set_shared(tab, true)? {
+            self.audit_note(&format!(
+                "operator approved sharing {label} (tab {tab}) with agents"
+            ));
+            crate::emit_share_state(&self.0.app);
+        }
+        crate::kick_streaming(&state).await;
+        Ok(tool_ok(&format!(
+            "{label} was already open; it is now shared with agents as tab {tab}. Pass target: \"{tab}\""
+        )))
+    }
+
+    /// Approved `open_saved_host`: connect in a new background tab with the
+    /// credentials from the OS credential store, which never reach the agent
+    /// or the webview. Returns the result and the new tab id.
+    async fn open_saved(
+        &self,
+        host: &crate::settings::SavedHost,
+        saved: &[crate::settings::SavedHost],
+    ) -> Result<(Value, u32), String> {
+        let _serial = self.0.open_lock.lock().await;
+        let label = display_name(host);
+        // a concurrent call may have opened it while this one waited
+        let state = self.0.app.state::<crate::AppState>();
+        if let Some(tab) = state.find_tab(&host.host, host.port, host.protocol) {
+            let v = self.share_existing(tab, &label).await?;
+            return Ok((v, tab));
+        }
+        let (tab, _info) = crate::open_saved_for_agent(&self.0.app, host).await?;
+        self.audit_note(&format!(
+            "agent opened {} (tab {tab}) with its saved credentials; it is shared with agents",
+            tab_label(&host.host, host.port, host.protocol, saved)
+        ));
+        Ok((
+            tool_ok(&format!(
+                "opened {label} as tab {tab}, in the background and shared with agents. Pass target: \"{tab}\""
+            )),
+            tab,
+        ))
     }
 
     async fn execute(
         &self,
         name: &str,
         args: &Value,
-        session: &crate::rfb::SessionHandle,
+        session: &crate::session::SessionHandle,
+        on: &str,
     ) -> Result<Value, String> {
         let (fbw, fbh) = session.dims();
         let clamp_x = |v: i64| v.clamp(0, fbw.saturating_sub(1) as i64) as u16;
@@ -479,14 +818,17 @@ impl AgentBridge {
                 let png = session.screenshot_png().map_err(|e| e.to_string())?;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
                 Ok(json!({
-                    "content": [{ "type": "image", "data": b64, "mimeType": "image/png" }]
+                    "content": [
+                        { "type": "image", "data": b64, "mimeType": "image/png" },
+                        { "type": "text", "text": format!("screen of {on}") }
+                    ]
                 }))
             }
             "type_text" => {
                 let text = arg_s("text");
                 session.type_text(text).await.map_err(|e| e.to_string())?;
                 Ok(tool_ok(&format!(
-                    "typed {} characters",
+                    "typed {} characters on {on}",
                     text.chars().count()
                 )))
             }
@@ -515,7 +857,7 @@ impl AgentBridge {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                Ok(tool_ok("key combo sent"))
+                Ok(tool_ok(&format!("key combo sent to {on}")))
             }
             "move_pointer" => {
                 let (x, y) = (
@@ -526,7 +868,7 @@ impl AgentBridge {
                     .send_pointer(x, y, 0)
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok(tool_ok(&format!("pointer at {x},{y}")))
+                Ok(tool_ok(&format!("pointer at {x},{y} on {on}")))
             }
             "click" => {
                 let (x, y) = (
@@ -561,7 +903,7 @@ impl AgentBridge {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                Ok(tool_ok(&format!("clicked {x},{y}")))
+                Ok(tool_ok(&format!("clicked {x},{y} on {on}")))
             }
             "scroll" => {
                 let (x, y) = (
@@ -584,16 +926,21 @@ impl AgentBridge {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                Ok(tool_ok(&format!("scrolled {}", arg_s("direction"))))
+                Ok(tool_ok(&format!("scrolled {} on {on}", arg_s("direction"))))
             }
-            "get_clipboard" => Ok(tool_ok(&session.remote_clipboard())),
+            "get_clipboard" => Ok(json!({
+                "content": [
+                    { "type": "text", "text": session.remote_clipboard().map_err(|e| e.to_string())? },
+                    { "type": "text", "text": format!("clipboard of {on}") }
+                ]
+            })),
             "set_clipboard" => {
                 let text = arg_s("text");
                 session
                     .set_remote_clipboard(text)
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok(tool_ok("remote clipboard set"))
+                Ok(tool_ok(&format!("remote clipboard set on {on}")))
             }
             other => Err(format!("unknown tool: {other}")),
         }
@@ -605,7 +952,7 @@ impl AgentBridge {
         agent: &str,
         tool: &str,
         args: &Value,
-        tab: u32,
+        tab: Option<u32>,
         background: bool,
         decision: &str,
         result: &str,
@@ -652,10 +999,10 @@ impl AgentBridge {
 // --- MCP tool schemas -------------------------------------------------------
 
 fn tool_specs() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "screenshot",
-            "description": "Capture the current remote screen as a PNG image.",
+            "description": "Capture a session's remote screen as a PNG image.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -669,7 +1016,7 @@ fn tool_specs() -> Value {
         },
         {
             "name": "key_combo",
-            "description": "Press a chord, e.g. [\"ctrl\",\"alt\",\"delete\"] or [\"ctrl\",\"c\"]. Keys are pressed in order and released in reverse.",
+            "description": "Press a chord, e.g. [\"ctrl\",\"alt\",\"delete\"] or [\"ctrl\",\"c\"]. Keys are pressed in order and released in reverse. To paste in Windows Terminal, use [\"ctrl\",\"shift\",\"v\"]: the terminal handles it itself, while [\"ctrl\",\"v\"] goes to the shell. If a terminal prompt shows a literal ^V or ^H, a killed program left that console in raw input mode and more typing will not fix it; open a new terminal tab with [\"ctrl\",\"shift\",\"t\"].",
             "inputSchema": {
                 "type": "object",
                 "properties": { "keys": { "type": "array", "items": { "type": "string" } } },
@@ -713,19 +1060,160 @@ fn tool_specs() -> Value {
         },
         {
             "name": "get_clipboard",
-            "description": "Return the remote clipboard text, as last sent by the remote host.",
+            "description": "Return the remote clipboard text, as last sent by the remote host. VNC sessions only.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "set_clipboard",
-            "description": "Set the remote clipboard via the standard VNC clipboard channel.",
+            "description": "Set the remote clipboard via the standard VNC clipboard channel (VNC sessions only; on RDP use type_text). Then paste with the app's own chord: [\"ctrl\",\"shift\",\"v\"] in Windows Terminal, [\"ctrl\",\"v\"] in most other Windows apps.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "text": { "type": "string" } },
                 "required": ["text"]
             }
         }
-    ])
+    ]);
+    if let Some(list) = tools.as_array_mut() {
+        for tool in list.iter_mut() {
+            tool["inputSchema"]["properties"]["target"] = json!({
+                "type": "string",
+                "description": "Which session to act on: a saved host name, host[:port], or a tab id from list_targets. Required when the operator has shared more than one session."
+            });
+        }
+        list.push(json!({
+            "name": "list_targets",
+            "description": "List the sessions available to agents: tab id, name, protocol, address, and whether the operator is viewing it. Pass one as `target` to the other tools.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }));
+        list.push(json!({
+            "name": "list_saved_hosts",
+            "description": "List the operator's saved hosts (name, group, protocol, address) and whether open_saved_host can open each one. Credentials are never returned.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }));
+        list.push(json!({
+            "name": "open_saved_host",
+            "description": "Ask the operator to open a saved host in a new background tab with its stored credentials and share it with agents. If the operator already has it open, asks to share that tab instead. Returns the tab id to pass as `target`. The operator approves each call unless they allow-listed this tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Saved host name (or address) from list_saved_hosts." },
+                    "group": { "type": "string", "description": "Group, to pick between saved hosts with the same name." },
+                    "protocol": { "type": "string", "enum": ["vnc", "rdp"], "description": "Protocol, to pick between a host saved for both." }
+                },
+                "required": ["name"]
+            }
+        }));
+    }
+    tools
+}
+
+fn list_targets(tabs: &[TabInfo], saved: &[crate::settings::SavedHost]) -> Value {
+    let list: Vec<Value> = target::addressable(tabs)
+        .iter()
+        .map(|t| {
+            json!({
+                "tab": t.id,
+                "name": tab_label(&t.host, t.port, t.protocol, saved),
+                "protocol": t.protocol,
+                "address": format!("{}:{}", t.host, t.port),
+                "viewing": t.active,
+                "shared": t.shared,
+            })
+        })
+        .collect();
+    tool_json(&json!(list))
+}
+
+fn list_saved_hosts(saved: &[crate::settings::SavedHost]) -> Value {
+    let list: Vec<Value> = saved
+        .iter()
+        .map(|h| {
+            let openable = agent_openable(h);
+            json!({
+                "name": display_name(h),
+                "group": h.group,
+                "protocol": h.protocol,
+                "address": format!("{}:{}", h.host, h.port),
+                "agent_can_open": openable.is_ok(),
+                "note": openable.err(),
+            })
+        })
+        .collect();
+    tool_json(&json!(list))
+}
+
+/// Whether `open_saved_host` may open this saved host. Smartcard sign-in needs
+/// fresh operator consent and a PIN, and RDP needs a saved password.
+fn agent_openable(h: &crate::settings::SavedHost) -> Result<(), String> {
+    use crate::session::Protocol;
+    if h.protocol == Protocol::Rdp {
+        if h.rdp_auth != crate::rdp::auth::AuthMode::Password {
+            return Err("smartcard sign-in: the operator must connect this host".into());
+        }
+        if !h.has_password {
+            return Err("no saved password: the operator must connect this host".into());
+        }
+    }
+    Ok(())
+}
+
+fn display_name(h: &crate::settings::SavedHost) -> String {
+    if h.name.trim().is_empty() {
+        format!("{}:{}", h.host, h.port)
+    } else {
+        h.name.trim().to_string()
+    }
+}
+
+fn protocol_name(p: crate::session::Protocol) -> &'static str {
+    match p {
+        crate::session::Protocol::Vnc => "VNC",
+        crate::session::Protocol::Rdp => "RDP",
+    }
+}
+
+fn fmt_minutes(minutes: u32) -> String {
+    match minutes {
+        m if m % 60 == 0 && m >= 60 => format!("{}h", m / 60),
+        m => format!("{m}m"),
+    }
+}
+
+/// The call's `target`. Agents may send a tab id as a JSON number.
+fn target_arg(args: &Value) -> Result<Option<String>, String> {
+    match args.get("target") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(_) => Err("`target` must be a string".into()),
+    }
+}
+
+fn protocol_arg(args: &Value) -> Result<Option<crate::session::Protocol>, String> {
+    match opt_str(args, "protocol")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None => Ok(None),
+        Some("vnc") => Ok(Some(crate::session::Protocol::Vnc)),
+        Some("rdp") => Ok(Some(crate::session::Protocol::Rdp)),
+        Some(_) => Err("`protocol` must be \"vnc\" or \"rdp\"".into()),
+    }
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> &'a str {
+    args.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn tool_json(v: &Value) -> Value {
+    tool_ok(&serde_json::to_string_pretty(v).unwrap_or_default())
 }
 
 // --- small helpers ----------------------------------------------------------
@@ -845,9 +1333,18 @@ async fn read_body(stream: &mut TcpStream, mut body: Vec<u8>, clen: usize) -> Op
     Some(body)
 }
 
-async fn write_json(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
+/// Write a JSON-RPC response. `session_id` is set on `initialize` only: MCP
+/// clients echo it as `Mcp-Session-Id`, so each agent is told apart.
+async fn write_json(
+    stream: &mut TcpStream,
+    body: &[u8],
+    session_id: Option<&str>,
+) -> std::io::Result<()> {
+    let session = session_id
+        .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{session}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -896,6 +1393,107 @@ mod tests {
         .unwrap();
         assert_eq!(load_audit_tip(&path), "second");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mcp_sessions_label_known_ids_and_evict_the_oldest() {
+        let mut s = McpSessions::default();
+        let id = |n: usize| format!("{n:032x}");
+        for n in 0..MAX_MCP_SESSIONS {
+            s.insert(id(n), format!("agent{n}"));
+        }
+        assert_eq!(s.label(Some(&id(0))), "agent0 #0000");
+        s.insert(id(MAX_MCP_SESSIONS), "late".into());
+        assert_eq!(s.label(Some(&id(0))), "unknown agent #0000");
+        assert_eq!(s.label(Some(&id(MAX_MCP_SESSIONS))), "late #0000");
+        assert_eq!(s.names.len(), MAX_MCP_SESSIONS);
+    }
+
+    #[test]
+    fn unknown_sessions_never_borrow_another_clients_name() {
+        let mut s = McpSessions::default();
+        s.insert("a".repeat(32), "claude-code".into());
+        assert_eq!(s.label(Some(&"dead".repeat(8))), "unknown agent #dead");
+        assert_eq!(s.label(Some("not-a-session")), "unknown agent");
+        assert_eq!(s.label(None), "unknown agent");
+    }
+
+    #[test]
+    fn target_arg_accepts_strings_and_tab_numbers() {
+        assert_eq!(target_arg(&json!({})), Ok(None));
+        assert_eq!(
+            target_arg(&json!({ "target": "AGENT01" })),
+            Ok(Some("AGENT01".into()))
+        );
+        assert_eq!(target_arg(&json!({ "target": 3 })), Ok(Some("3".into())));
+        assert!(target_arg(&json!({ "target": ["AGENT01"] })).is_err());
+    }
+
+    #[test]
+    fn exactly_the_session_tools_take_a_target() {
+        let specs = tool_specs();
+        let tools = specs.as_array().unwrap();
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            let has = t["inputSchema"]["properties"].get("target").is_some();
+            assert_eq!(has, SESSION_TOOLS.contains(&name), "{name}");
+        }
+        assert_eq!(tools.len(), SESSION_TOOLS.len() + 3);
+    }
+
+    #[test]
+    fn protocol_arg_is_strict() {
+        assert_eq!(protocol_arg(&json!({})), Ok(None));
+        assert_eq!(
+            protocol_arg(&json!({ "protocol": "RDP" })),
+            Ok(Some(crate::session::Protocol::Rdp))
+        );
+        assert!(protocol_arg(&json!({ "protocol": "snc" })).is_err());
+    }
+
+    #[test]
+    fn agents_cannot_open_smartcard_or_passwordless_rdp_hosts() {
+        use crate::session::Protocol;
+        let base = crate::settings::SavedHost {
+            protocol: Protocol::Rdp,
+            rdp_auth: crate::rdp::auth::AuthMode::Password,
+            width: None,
+            height: None,
+            name: "dc".into(),
+            host: "192.0.2.5".into(),
+            port: 3389,
+            username: Some("lab\\qa".into()),
+            has_password: true,
+            group: None,
+        };
+        assert!(agent_openable(&base).is_ok());
+        let no_pw = crate::settings::SavedHost {
+            has_password: false,
+            ..base.clone()
+        };
+        assert!(agent_openable(&no_pw).is_err());
+        let card = crate::settings::SavedHost {
+            rdp_auth: crate::rdp::auth::AuthMode::Smartcard,
+            ..base.clone()
+        };
+        assert!(agent_openable(&card).is_err());
+        // VNC without a saved password may still reach a no-auth server
+        let vnc = crate::settings::SavedHost {
+            protocol: Protocol::Vnc,
+            has_password: false,
+            port: 5900,
+            ..base
+        };
+        assert!(agent_openable(&vnc).is_ok());
+    }
+
+    #[test]
+    fn ack_minutes_are_clamped_and_formatted() {
+        assert_eq!(fmt_minutes(15), "15m");
+        assert_eq!(fmt_minutes(60), "1h");
+        assert_eq!(fmt_minutes(90), "90m");
+        assert_eq!(fmt_minutes(1440), "24h");
+        assert_eq!(0u32.clamp(1, MAX_ACK_MINUTES), 1);
     }
 
     #[test]

@@ -42,26 +42,41 @@ request/response IPC is the wrong shape.
 
 ## Phase 3 — Tabs (multi-session)
 
-- [x] Backend: `HashMap<u32, SessionHandle>` in `AppState`, with `active`
-  (focused) and `pinned` (agent target) tab ids; all input commands take a
-  `session_id`; the read loop tags every frame with its id.
+- [x] Backend: `HashMap<u32, OpenTab>` in `AppState`, with the `active`
+  (focused) tab id and the set of tabs `shared` with agents; all input commands
+  take a `session_id`; the read loop tags every frame with its id.
 - [x] Frontend: tab bar, one canvas per session, frames routed to the right
   canvas by id; `+`/close/switch.
 - [x] Hidden tabs stop requesting incremental updates (per-session `active`
   flag; the read loop stops re-arming) so a backgrounded tab uses zero
   bandwidth; switching fires one full-frame request via `set_active`.
-- [x] Agent Bridge scoping updated for tabs: the agent drives the **pinned**
-  tab (or active if none pinned). Acting on a tab the operator isn't viewing is
-  flagged `background` in the audit; autonomous-on-background requires an
-  accepted warning that is itself logged.
-- Needs live 2-tab verification (built + compiles + boots; the `session_id`
-  camelCase→snake_case arg path is first-exercised here).
+- [x] Agent Bridge scoping updated for tabs: agents drive the tabs the operator
+  **shares** (or the active tab if none is shared), each call naming its
+  `target`. Acting on a tab the operator isn't viewing is flagged `background`
+  in the audit; auto-approval there requires a per-tab acknowledgement that is
+  itself logged.
+- [ ] Live multi-agent verification: two agents on two lab hosts (one VNC, one
+  RDP), each driving its own `target`, with the background gate holding per tab.
 
 ## Phase 4 — Connection manager
 
 - [x] Saved hosts with credentials in the OS keychain (Windows Credential Manager /
   macOS Keychain) — turns the recent-hosts chips into a real connection manager,
   with user-named groups.
+
+## Phase 4b — RDP compatibility
+
+- [x] IronRDP-based RDP sessions with mandatory TLS/NLA, explicit SHA-256
+  host-key trust (renewal with the same key accepted, changed keys blocked),
+  desktop-size selection, and the shared session/tab/input path, including
+  paste-as-keystrokes and the Agent Bridge.
+- [x] Opt-in Windows FreeRDP/OpenH264 build (`rdp-freerdp`): EGFX video,
+  remote cursor shapes, playback-only audio with per-session mute.
+- [ ] Live Windows interoperability qualification; macOS RDP testing.
+- [ ] Experimental smartcard/PIV NLA sign-in: live lab qualification
+  ([RDP_SMARTCARD_LAB.md](RDP_SMARTCARD_LAB.md)).
+- [ ] RDP clipboard synchronization (deliberately off for now; agents and
+  operators use paste-as-keystrokes).
 
 ## Pillar: Agent Bridge (MCP) — the product-defining bet
 
@@ -113,8 +128,25 @@ feature-review checklist live in [SECURITY.md](SECURITY.md).
       (timestamp, agent id, tool, args, decision, result).
 - [x] **Local-only transport**: MCP server binds 127.0.0.1 with a one-time bearer
       token; never exposed to the network.
-- [x] **Session scoping**: tools reach only the session AppState currently holds —
-      the agent cannot address a host the user isn't connected to.
+- [x] **Session scoping**: tools reach only tabs the operator shares (or the
+      active tab when none is shared); an agent cannot address a host the user
+      isn't connected to. Targets match only operator-controlled identifiers
+      (tab id, saved-host name, connected address), never a server-reported name.
+- [x] **Per-call target, several agents**: every session tool takes an optional
+      `target`; `list_targets` lists shared tabs; several shared tabs and no
+      `target` is refused. Each MCP session gets an `Mcp-Session-Id`, so prompts,
+      activity and audit lines name the agent, and audit lines record whether
+      policy or the operator approved the call.
+- [x] **Per-tab background acknowledgement**: held in memory, configurable from
+      15 minutes to 24 hours, ended by unsharing, a dropped connection, or restart.
+- [x] **Operator-approved session opening**: `list_saved_hosts` /
+      `open_saved_host` let an agent ask to open a saved host in a background,
+      shared tab with keychain credentials it never sees. Resolved before
+      consent so the prompt names the real host; already-open hosts are shared
+      rather than reconnected; smartcard and password-less RDP hosts are refused.
+      Autonomous mode never auto-approves it.
+- [ ] **Sticky per-session target**: let an agent bind its MCP session to one
+      tab once, so it can omit `target` on each call.
 
 - [x] **Renderer secret exposure reduced**: saved host passwords are consumed
       backend-side for saved/reconnect flows; renderer clipboard permissions are
@@ -130,7 +162,7 @@ feature-review checklist live in [SECURITY.md](SECURITY.md).
 - [x] **MCP local transport rate limiting**: authenticated MCP requests are capped
       to a local burst/window to limit runaway clients and accidental loops.
 - [x] **Renderer command-surface narrowing**: renderer-originated input commands
-      can only affect the active visible tab; background/pinned agent actions stay
+      can only affect the active visible tab; background/shared agent actions stay
       on the audited Agent Bridge path.
 - [x] **Manual password state lifetime reduced**: manually entered passwords are
       cleared from React state as soon as a connect attempt is submitted.

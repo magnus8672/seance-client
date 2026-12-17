@@ -5,6 +5,9 @@ description = "A modern, cross-platform VNC client"
 edition = "2021"
 license = "Apache-2.0"
 
+[features]
+rdp-freerdp = []
+
 [lib]
 name = "seance_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -30,3 +33,12 @@ flate2 = "1"
 png = "0.17"
 base64 = "0.22"
 sha2 = "0.10"
+ironrdp-connector = "=0.10.0"
+ironrdp-core = "0.2"
+ironrdp-pdu = "0.9"
+ironrdp-graphics = "0.9"
+ironrdp-session = "=0.11.0"
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+x509-cert = { version = "0.2", features = ["std"] }
+zeroize = { version = "1" }

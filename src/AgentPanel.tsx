@@ -10,11 +10,21 @@ interface BridgeInfo {
 
 type ConsentMode = "ask" | "allowlist" | "autonomous";
 
+/// What the backend shares with agents. The backend owns it and pushes every
+/// change as `agent-share-changed`; the panel only renders it.
+export interface ShareState {
+  shared: number[];
+  /// Live acknowledgements for unattended actions: tab -> expiry (epoch ms).
+  acks: { tab: number; expires: number }[];
+  ack_minutes: number;
+}
+
 interface ConsentRequest {
   id: number;
   tool: string;
   agent: string;
-  tab?: number;
+  tab?: number | null;
+  detail?: string | null;
 }
 
 interface Activity {
@@ -23,7 +33,8 @@ interface Activity {
   agent?: string;
   error?: string;
   note?: string;
-  tab?: number;
+  detail?: string | null;
+  tab?: number | null;
   background?: boolean;
   ts: number;
 }
@@ -37,6 +48,7 @@ interface SessionRef {
 interface AgentPanelProps {
   sessions: SessionRef[];
   activeId: number | null;
+  share: ShareState;
 }
 
 // keep the feed bounded — this is a live view, not the audit log
@@ -50,9 +62,20 @@ const AGENT_TOOLS = [
   ["scroll", "Scroll"],
   ["get_clipboard", "Get clipboard"],
   ["set_clipboard", "Set clipboard"],
+  ["list_targets", "List targets"],
+  ["list_saved_hosts", "List saved hosts"],
+  ["open_saved_host", "Open saved hosts"],
 ] as const;
 
-export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
+const ACK_DURATIONS = [
+  [15, "15 minutes"],
+  [60, "1 hour"],
+  [240, "4 hours"],
+  [480, "8 hours"],
+  [1440, "24 hours"],
+] as const;
+
+export default function AgentPanel({ sessions, activeId, share }: AgentPanelProps) {
   const [open, setOpen] = useState(false);
   const [info, setInfo] = useState<BridgeInfo | null>(null);
   const [mode, setMode] = useState<ConsentMode>("ask");
@@ -60,9 +83,8 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
   const [activity, setActivity] = useState<Activity[]>([]);
   const [pending, setPending] = useState<ConsentRequest[]>([]);
   const [copied, setCopied] = useState("");
-  // which tab the agent drives (null = follow the active tab)
-  const [pinned, setPinned] = useState<number | null>(null);
-  const [acceptedBg, setAcceptedBg] = useState(false);
+  const [shareError, setShareError] = useState("");
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     invoke<BridgeInfo>("agent_bridge_info")
@@ -72,31 +94,39 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
         setAllowList(i.allow);
       })
       .catch(() => {});
+    // acknowledgement expiry is enforced in the backend; this only refreshes
+    // the countdown shown here
+    const tick = window.setInterval(() => setNow(Date.now()), 30_000);
+    return () => window.clearInterval(tick);
   }, []);
 
-  // drop a pin if its tab closed
-  useEffect(() => {
-    if (pinned != null && !sessions.some((s) => s.id === pinned)) {
-      setPinned(null);
-      invoke("set_pinned", { id: null }).catch(() => {});
-    }
-  }, [sessions, pinned]);
+  const shared = share.shared;
+  const ackUntil = useCallback(
+    (tab: number) => share.acks.find((a) => a.tab === tab)?.expires ?? 0,
+    [share.acks],
+  );
 
-  const changePin = useCallback((id: number | null) => {
-    setPinned(id);
-    setAcceptedBg(false);
-    invoke("set_pinned", { id }).catch(() => {});
+  const toggleShare = useCallback((id: number, on: boolean) => {
+    invoke("set_shared", { id, shared: on })
+      .then(() => setShareError(""))
+      .catch((e) => setShareError(String(e)));
   }, []);
 
-  // The agent drives the pinned tab (or the active tab if unpinned). It's a
-  // "background" action when that tab isn't the one being viewed.
-  const effectiveTab = pinned ?? activeId;
-  const isBackground = effectiveTab != null && effectiveTab !== activeId;
-  const needsBgAck = mode === "autonomous" && isBackground && !acceptedBg;
+  // Agents drive the shared tabs (or the active tab if none is shared). An
+  // action is "background" on a shared tab the operator isn't viewing. With
+  // several shared, switching your view backgrounds any of them, so all of
+  // them can be accepted up front.
+  const bgTabs = shared.filter((id) => id !== activeId);
+  const ackTabs = mode === "ask" ? [] : shared.length > 1 ? shared : bgTabs;
+  const needsAck = ackTabs.filter((id) => ackUntil(id) <= now);
+  const acceptedTabs = ackTabs.filter((id) => ackUntil(id) > now);
 
-  const acceptBackground = useCallback(() => {
-    setAcceptedBg(true);
-    invoke("agent_accept_background").catch(() => {});
+  const acceptBackground = useCallback((tab: number) => {
+    invoke<number>("agent_accept_background", { tab }).catch((e) => setShareError(String(e)));
+  }, []);
+
+  const changeAckMinutes = useCallback((minutes: number) => {
+    invoke("agent_set_ack_minutes", { minutes }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -106,6 +136,10 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
       }),
       listen<ConsentRequest>("agent-consent-request", (e) => {
         setPending((p) => [...p, e.payload]);
+      }),
+      // a prompt the backend gave up on (timed out = denied) leaves the queue
+      listen<{ id: number }>("agent-consent-closed", (e) => {
+        setPending((p) => p.filter((r) => r.id !== e.payload.id));
       }),
     ];
     return () => subs.forEach((s) => s.then((f) => f()));
@@ -147,7 +181,7 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
   );
 
   const tabName = useCallback(
-    (id?: number) => {
+    (id?: number | null) => {
       if (id == null) return "the active session";
       const s = sessions.find((x) => x.id === id);
       return s ? s.name || s.host : `tab ${id}`;
@@ -155,17 +189,22 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
     [sessions],
   );
 
+  const until = (ms: number) =>
+    new Date(ms).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+
   // a live count of in-flight consent prompts drives the toolbar badge
   const badge = pending.length;
+  const attention = badge > 0 || needsAck.length > 0;
+  const ask = pending[0];
 
   return (
     <>
       <button
-        className={`btn ${badge ? "btn-alert" : ""}`}
+        className={`btn ${attention ? "btn-alert" : ""}`}
         onClick={() => setOpen((o) => !o)}
-        title="Agent Bridge — let an AI assistant observe and drive this session"
+        title="Agent Bridge — let an AI assistant observe and drive your sessions"
       >
-        Agent Bridge{badge ? ` (${badge})` : ""}
+        Agent Bridge{badge ? ` (${badge})` : needsAck.length ? " (!)" : ""}
       </button>
 
       {open && (
@@ -226,29 +265,34 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
           </div>
 
           <div className="agent-section">
-            <h4>Target tab</h4>
+            <h4>Shared with agents</h4>
             <p className="agent-hint">
-              Which session the agent drives. Pin one, or follow whichever tab
-              you're viewing.
+              Tabs agents may drive. With none checked, agents follow the tab
+              you're viewing. With several, each call must name its target, so
+              several agents can each work on their own host.
             </p>
-            <select
-              className="agent-select"
-              value={pinned ?? ""}
-              onChange={(e) =>
-                changePin(e.target.value === "" ? null : Number(e.target.value))
-              }
-            >
-              <option value="">Follow active tab</option>
-              {sessions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  Pin: {s.name || s.host}
-                </option>
-              ))}
-            </select>
-            {isBackground && (
+            {sessions.length === 0 ? (
+              <p className="agent-hint">No open sessions.</p>
+            ) : (
+              <div className="allow-tools">
+                {sessions.map((s) => (
+                  <label key={s.id} className="allow-tool">
+                    <input
+                      type="checkbox"
+                      checked={shared.includes(s.id)}
+                      onChange={(e) => toggleShare(s.id, e.target.checked)}
+                    />
+                    {s.name || s.host}
+                    <span className="share-tab-id">#{s.id}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {shareError && <p className="agent-warn">{shareError}</p>}
+            {bgTabs.length > 0 && (
               <p className="agent-hint">
-                Pinned to a tab you're not viewing — the agent acts in the
-                background. Per-call prompts still show what it's doing.
+                Shared tabs you're not viewing are driven in the background.
+                Per-call prompts still show what agents are doing.
               </p>
             )}
           </div>
@@ -272,9 +316,10 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
                 </label>
               ))}
             </div>
-            {mode === "autonomous" && !isBackground && (
+            {mode === "autonomous" && (
               <p className="agent-warn">
-                Every tool call runs without asking. Watch the activity feed.
+                Tool calls on shared tabs run without asking. Watch the activity
+                feed. Opening saved hosts still asks.
               </p>
             )}
             {mode === "allowlist" && (
@@ -291,18 +336,49 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
                 ))}
               </div>
             )}
-            {needsBgAck && (
-              <div className="agent-bg-warn">
+            {mode !== "ask" && (
+              <div className="agent-field">
+                <span className="agent-label">Unattended for</span>
+                <select
+                  className="agent-select"
+                  value={share.ack_minutes}
+                  onChange={(e) => changeAckMinutes(Number(e.target.value))}
+                  title="How long accepting unattended actions on a background tab lasts"
+                >
+                  {ACK_DURATIONS.map(([m, label]) => (
+                    <option key={m} value={m}>
+                      {label}
+                    </option>
+                  ))}
+                  {!ACK_DURATIONS.some(([m]) => m === share.ack_minutes) && (
+                    <option value={share.ack_minutes}>{share.ack_minutes} minutes</option>
+                  )}
+                </select>
+              </div>
+            )}
+            {needsAck.map((id) => (
+              <div key={id} className="agent-bg-warn">
                 <p>
-                  <strong>Autonomous on a background tab.</strong> The agent will
-                  act without prompts on a session you aren't watching. You are
-                  responsible for what it does there.
+                  <strong>Unattended actions on {tabName(id)}.</strong> Once you
+                  accept, auto-approved calls run there without prompts whenever
+                  you aren't viewing it, for the duration above. Unsharing the tab
+                  or a dropped connection ends it early. You are responsible for
+                  what agents do there.
                 </p>
-                <button className="btn btn-tiny btn-danger" onClick={acceptBackground}>
+                <button
+                  className="btn btn-tiny btn-danger"
+                  onClick={() => acceptBackground(id)}
+                >
                   I accept — log it
                 </button>
               </div>
-            )}
+            ))}
+            {acceptedTabs.map((id) => (
+              <p key={id} className="agent-hint">
+                Unattended actions accepted on {tabName(id)} until{" "}
+                {until(ackUntil(id))}.
+              </p>
+            ))}
           </div>
 
           <div className="agent-section agent-feed">
@@ -319,6 +395,8 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
                   ) : (
                     <li key={i} className={`act act-${a.phase}`}>
                       <span className="act-tool">{a.tool}</span>
+                      {a.tab != null && <span className="act-target">{tabName(a.tab)}</span>}
+                      {a.agent && <span className="act-target">{a.agent}</span>}
                       {a.background && <span className="act-bg">bg</span>}
                       <span className="act-phase">{a.phase}</span>
                       {a.error && <span className="act-error">{a.error}</span>}
@@ -331,24 +409,32 @@ export default function AgentPanel({ sessions, activeId }: AgentPanelProps) {
         </div>
       )}
 
-      {pending.length > 0 && (
+      {ask && (
         <div className="modal-backdrop">
           <div className="modal consent-modal" onClick={(e) => e.stopPropagation()}>
             <h3>Allow agent action?</h3>
             <p className="modal-hint">
-              <strong>{pending[0].agent}</strong> wants to call{" "}
-              <code>{pending[0].tool}</code> on{" "}
-              <strong>{tabName(pending[0].tab)}</strong>
-              {pending[0].tab != null && pending[0].tab !== activeId
-                ? " — a tab you're not viewing"
-                : ""}
-              .
+              <strong>{ask.agent}</strong>{" "}
+              {ask.detail ? (
+                <>wants to {ask.detail}.</>
+              ) : (
+                <>
+                  wants to call <code>{ask.tool}</code>
+                  {ask.tab != null && (
+                    <>
+                      {" "}on <strong>{tabName(ask.tab)}</strong>
+                      {ask.tab !== activeId ? ", a tab you're not viewing" : ""}
+                    </>
+                  )}
+                  .
+                </>
+              )}
             </p>
             <div className="modal-actions">
-              <button className="btn btn-danger" onClick={() => respond(pending[0].id, false)}>
+              <button className="btn btn-danger" onClick={() => respond(ask.id, false)}>
                 Deny
               </button>
-              <button className="btn btn-primary" onClick={() => respond(pending[0].id, true)}>
+              <button className="btn btn-primary" onClick={() => respond(ask.id, true)}>
                 Allow
               </button>
             </div>

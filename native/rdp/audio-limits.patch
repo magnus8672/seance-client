@@ -1,0 +1,45 @@
+diff --git a/channels/rdpsnd/client/rdpsnd_main.c b/channels/rdpsnd/client/rdpsnd_main.c
+--- a/channels/rdpsnd/client/rdpsnd_main.c
++++ b/channels/rdpsnd/client/rdpsnd_main.c
+@@ -1167,14 +1167,29 @@ static UINT rdpsnd_virtual_channel_event_data_received(rdpsndPlugin* plugin, void*
+ 	if ((dataFlags & CHANNEL_FLAG_SUSPEND) || (dataFlags & CHANNEL_FLAG_RESUME))
+ 		return CHANNEL_RC_OK;
+ 
++	/* Seance: cap static audio reassembly and its single-producer work queue. */
++	if (totalLength == 0 || totalLength > 128 * 1024 || dataLength > totalLength)
++		return ERROR_INVALID_DATA;
++
+ 	if (dataFlags & CHANNEL_FLAG_FIRST)
+ 	{
++		if (plugin->data_in)
++			return ERROR_INVALID_DATA;
++		if (plugin->async && MessageQueue_Size(plugin->queue) >= 32)
++			return ERROR_INVALID_DATA;
+ 		if (!plugin->data_in)
+ 			plugin->data_in = StreamPool_Take(plugin->pool, totalLength);
+ 
++		if (!plugin->data_in)
++			return CHANNEL_RC_NO_MEMORY;
+ 		Stream_ResetPosition(plugin->data_in);
+ 	}
+ 
++	if (!plugin->data_in || Stream_GetPosition(plugin->data_in) > totalLength - dataLength)
++		return ERROR_INVALID_DATA;
++	if ((dataFlags & CHANNEL_FLAG_LAST) &&
++	    Stream_GetPosition(plugin->data_in) + dataLength != totalLength)
++		return ERROR_INVALID_DATA;
+ 	if (!Stream_EnsureRemainingCapacity(plugin->data_in, dataLength))
+ 		return CHANNEL_RC_NO_MEMORY;
+ 
+@@ -1479,8 +1494,11 @@ static DWORD WINAPI play_thread(LPVOID arg)
+ 		s = message.wParam;
+ 		error = rdpsnd_recv_pdu(rdpsnd, s);
+ 
+ 		if (error)
++		{
++			setChannelError(rdpsnd->rdpcontext, error, "Seance audio PDU rejected");
+ 			return error;
++		}
+ 	}
+ 
+ 	return CHANNEL_RC_OK;

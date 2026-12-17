@@ -11,7 +11,7 @@
 
 mod apple_auth;
 mod des_auth;
-mod framebuffer;
+pub(crate) mod framebuffer;
 mod keysym;
 mod zrle;
 
@@ -83,8 +83,8 @@ pub struct ServerInfo {
     /// (legacy DES, ≤8-char-effective), or "apple-dh" (anonymous DH, no server
     /// identity). Surfaced so the UI can be honest about the session's posture.
     pub security: String,
-    /// Whether the transport is encrypted. Always false today — raw TCP;
-    /// TLS/VeNCrypt support is on the roadmap.
+    /// Whether the transport is encrypted. The currently supported RFB
+    /// transports use raw TCP, so this is always false.
     pub encrypted: bool,
 }
 
@@ -484,7 +484,7 @@ async fn read_loop(
                                 px[3] = 255;
                             }
                             handle.0.fb.lock().unwrap().blit(x, y, w, h, &buf);
-                            frames.send_rect(session, x, y, w, h, &buf);
+                            frames.send_rect(session, x, y, w, h, &buf).await;
                         }
                         // CopyRect: frontend copies the region within its canvas
                         1 => {
@@ -496,7 +496,9 @@ async fn read_loop(
                                 .lock()
                                 .unwrap()
                                 .copy_rect(x, y, w, h, src_x, src_y);
-                            frames.send_copyrect(session, x, y, w, h, src_x, src_y);
+                            frames
+                                .send_copyrect(session, x, y, w, h, src_x, src_y)
+                                .await;
                         }
                         // ZRLE
                         16 => {
@@ -513,7 +515,7 @@ async fn read_loop(
                             let raw = inflate(&mut zlib, &comp, max_out)?;
                             let rgba = zrle::decode(&raw, w as usize, h as usize)?;
                             handle.0.fb.lock().unwrap().blit(x, y, w, h, &rgba);
-                            frames.send_rect(session, x, y, w, h, &rgba);
+                            frames.send_rect(session, x, y, w, h, &rgba).await;
                         }
                         // Cursor pseudo-encoding: render the pointer locally.
                         // x,y are the hotspot; payload is pixels + 1-bit mask.
@@ -535,13 +537,13 @@ async fn read_loop(
                                 px.swap(0, 2); // BGRA -> RGBA
                                 px[3] = if visible { 255 } else { 0 };
                             }
-                            frames.send_cursor(session, x, y, w, h, &pixels);
+                            frames.send_cursor(session, x, y, w, h, &pixels).await;
                         }
                         // DesktopSize pseudo-encoding
                         -223 => {
                             check_dims(w, h)?;
                             handle.0.fb.lock().unwrap().resize(w, h);
-                            frames.send_resize(session, w, h);
+                            frames.send_resize(session, w, h).await;
                         }
                         other => {
                             return Err(format!("server sent unrequested encoding {other}").into())

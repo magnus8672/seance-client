@@ -1,0 +1,28 @@
+diff --git a/channels/rdpdr/client/rdpdr_main.c b/channels/rdpdr/client/rdpdr_main.c
+--- a/channels/rdpdr/client/rdpdr_main.c
++++ b/channels/rdpdr/client/rdpdr_main.c
+@@ -2013,6 +2013,12 @@ static UINT rdpdr_virtual_channel_event_data_received(rdpdrPlugin* rdpdr, void* pDat
+ 		return CHANNEL_RC_OK;
+ 	}
+ 
++	/* Seance uses the control handshake only, with no redirected devices. */
++	if (totalLength == 0 || totalLength > 64 * 1024 || dataLength > totalLength)
++		return ERROR_INVALID_DATA;
++	if ((dataFlags & CHANNEL_FLAG_FIRST) && rdpdr->async && MessageQueue_Size(rdpdr->queue) >= 32)
++		return ERROR_INVALID_DATA;
++
+ 	if (dataFlags & CHANNEL_FLAG_FIRST)
+ 	{
+ 		if (rdpdr->data_in != nullptr)
+@@ -2037,6 +2043,11 @@ static UINT rdpdr_virtual_channel_event_data_received(rdpdrPlugin* rdpdr, void* pDat
+ 	}
+ 
+ 	wStream* data_in = rdpdr->data_in;
++	if (Stream_GetPosition(data_in) > totalLength - dataLength)
++		return ERROR_INVALID_DATA;
++	if ((dataFlags & CHANNEL_FLAG_LAST) &&
++	    Stream_GetPosition(data_in) + dataLength != totalLength)
++		return ERROR_INVALID_DATA;
+ 	if (!Stream_EnsureRemainingCapacity(data_in, dataLength))
+ 	{
+ 		WLog_Print(rdpdr->log, WLOG_ERROR, "Stream_EnsureRemainingCapacity failed!");
